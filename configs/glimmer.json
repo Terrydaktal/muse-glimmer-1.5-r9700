@@ -1,0 +1,27 @@
+{
+  "adapter": "llama.cpp",
+  "model": "muse-glimmer-1.5-30b-abliterated",
+  "contextWindow": 786432,
+  "image": "e97f9da052d59a3e36958dfab4c6e2111372786810eaba317305884c8fba37c9",
+  "release": "6e57182938fdf4a0a201d12efadef3534b8bed4d",
+  "source_sha256": "6ab380806abbfd6ccf2f09ea61f554b7a47ea24e2b4073d9e12c8ede867e8184",
+  "weights": "Muse-Glimmer-1.5-30B-INT4-Q4_K",
+  "repo": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+  "revision": "916bf4e6737f6e99751310a7d4c569f21da516aa",
+  "files": {
+    "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
+    "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf": "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2",
+    "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf": "7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827"
+  },
+  "lora": {
+    "repo": "mrfakename/Muse-Glimmer-1.5-30B-abliterated",
+    "revision": "ab706eaaf09371da243405ac1c270a35347b28ca",
+    "file": "abliteration-lora.gguf",
+    "sha256": "97a585bd2b44ab335f3612791dc581679fbf6e980e3a3c77fcbbdcc90a64a123"
+  },
+  "main": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+  "projector": "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+  "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+  "draft_type": "draft-dflash2",
+  "draft_tokens": 7
+}
