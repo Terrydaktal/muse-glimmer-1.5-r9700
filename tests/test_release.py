@@ -1,0 +1,55 @@
+import hashlib
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import release
+
+
+class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        self.profile = release.read(release.PROFILE)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_pins(self):
+        release.validate(self.profile)
+        for update in (
+            {"port": 8000},
+            {"draft_tokens": 0},
+            {"source_sha256": "bad"},
+            {"draft": self.profile["main"]},
+            {"weights": "../../models"},
+            {"release": "main"},
+        ):
+            with self.subTest(update=update), self.assertRaises(ValueError):
+                release.validate(self.profile | update)
+
+    def test_installation(self):
+        p = self.profile
+        model = self.root / "models" / p["weights"]
+        model.mkdir(parents=True)
+        p["files"] = {k: hashlib.sha256(k.encode()).hexdigest() for k in p["files"]}
+        lora = p["lora"]["file"]
+        p["lora"]["sha256"] = hashlib.sha256(lora.encode()).hexdigest()
+        for name in [*p["files"], lora]:
+            (model / name).write_bytes(name.encode())
+        build = self.root / "runtime/releases" / p["release"] / "build"
+        (build / "bin").mkdir(parents=True)
+        for name in ("llama-server", "libllama.so", "libmtmd.so", "libggml-hip.so"):
+            (build / "bin" / name).write_bytes(b"fixture")
+        cache = build / "CMakeCache.txt"
+        cache.write_text(
+            "CMAKE_BUILD_TYPE:STRING=Release\nGGML_HIP:BOOL=ON\nCMAKE_HIP_ARCHITECTURES:STRING=gfx1201\nAMDGPU_TARGETS:STRING=gfx1201\nLLAMA_BUILD_SERVER:BOOL=ON\n"
+        )
+        result = release.verify_install(p, self.root)
+        self.assertEqual(len(result["verified_bytes"]), 4)
+        cache.write_text(cache.read_text().replace("gfx1201", "gfx1100"))
+        with self.assertRaisesRegex(ValueError, "build setting"):
+            release.verify_install(p, self.root)
+        (model / lora).write_bytes(b"incorrect")
+        with self.assertRaisesRegex(ValueError, "Checksum mismatch"):
+            release.verify_install(p, self.root)

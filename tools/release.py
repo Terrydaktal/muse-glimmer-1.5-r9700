@@ -1,0 +1,130 @@
+"""Verify the Glimmer release and check installed files."""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+PROFILE = ROOT / "configs/glimmer.json"
+FIELDS = {
+    "adapter",
+    "model",
+    "contextWindow",
+    "image",
+    "release",
+    "source_sha256",
+    "weights",
+    "repo",
+    "revision",
+    "files",
+    "lora",
+    "main",
+    "draft",
+    "projector",
+    "draft_type",
+    "draft_tokens",
+}
+
+
+def read(path):
+    def unique(items):
+        obj = dict(items)
+        if len(obj) != len(items):
+            raise ValueError(f"Duplicate key in {path}")
+        return obj
+
+    return json.loads(path.read_bytes(), object_pairs_hook=unique)
+
+
+def validate(profile):
+    """Only model data may cross into the manager's trusted configuration."""
+    if set(profile) != FIELDS or profile["adapter"] != "llama.cpp":
+        raise ValueError("Unexpected Glimmer profile fields or engine")
+    lora = profile["lora"]
+    if set(lora) != {"repo", "revision", "file", "sha256"}:
+        raise ValueError("Expected a pinned LoRA")
+    for key in ("contextWindow", "draft_tokens"):
+        if type(profile[key]) is not int or profile[key] <= 0:
+            raise ValueError(f"Invalid {key}")
+    if profile["draft_type"] != "draft-dflash2" or profile["draft_tokens"] > 256:
+        raise ValueError("Invalid DFlash-2 configuration")
+    for repo in (profile["repo"], lora["repo"]):
+        if not re.fullmatch(r"[\w-]+/[\w-][\w.-]*", repo, re.ASCII):
+            raise ValueError("Invalid model repository")
+    for rev in (profile["revision"], lora["revision"], profile["release"]):
+        if not re.fullmatch("[0-9a-f]{40}", rev):
+            raise ValueError("Unpinned source revision")
+    for key in ("weights", "model"):
+        if not re.fullmatch(r"[A-Za-z0-9][\w.-]*", profile[key], re.ASCII):
+            raise ValueError(f"Invalid {key}")
+    assets = {profile[k] for k in ("main", "projector", "draft")}
+    if len(assets) != 3 or assets != set(profile["files"]) or lora["file"] in assets:
+        raise ValueError("Expected three distinct GGUF files and a separate LoRA")
+    for name in assets | {lora["file"]}:
+        if not re.fullmatch(r"[A-Za-z0-9][\w.-]*\.gguf", name, re.ASCII):
+            raise ValueError("Invalid GGUF filename")
+    for sha in (
+        *profile["files"].values(),
+        lora["sha256"],
+        profile["image"],
+        profile["source_sha256"],
+    ):
+        if not re.fullmatch("[0-9a-f]{64}", sha):
+            raise ValueError("Invalid SHA-256 pin")
+
+
+def verify_install(profile, root):
+    validate(profile)
+    models = root / "models" / profile["weights"]
+    lora = profile["lora"]
+    sizes = {}
+    for name, digest in (profile["files"] | {lora["file"]: lora["sha256"]}).items():
+        path = models / name
+        with path.open("rb") as f:
+            if hashlib.file_digest(f, "sha256").hexdigest() != digest:
+                raise ValueError(f"Checksum mismatch for {name}")
+            sizes[name] = os.fstat(f.fileno()).st_size
+    build = root / "runtime/releases" / profile["release"] / "build"
+    cache = (build / "CMakeCache.txt").read_text()
+    for key, value in {
+        "CMAKE_BUILD_TYPE": "Release",
+        "GGML_HIP": "ON",
+        "CMAKE_HIP_ARCHITECTURES": "gfx1201",
+        "AMDGPU_TARGETS": "gfx1201",
+        "LLAMA_BUILD_SERVER": "ON",
+    }.items():
+        if not re.search(rf"^{key}:\w+={value}$", cache, re.MULTILINE):
+            raise ValueError(f"Unexpected build setting for {key}")
+    binaries = {}
+    for name in ("llama-server", "libggml-hip.so", "libllama.so", "libmtmd.so"):
+        with (build / "bin" / name).open("rb") as f:
+            binaries[name] = hashlib.file_digest(f, "sha256").hexdigest()
+    return {
+        "model": profile["model"],
+        "release": profile["release"],
+        "verified_bytes": sizes,
+        "observed_binary_sha256": binaries,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--installed",
+        type=Path,
+        help="Verify an installed Muse directory and print a JSON receipt.",
+    )
+    args = parser.parse_args()
+    p = read(PROFILE)
+    validate(p)
+    if args.installed:
+        print(json.dumps(verify_install(p, args.installed), indent=2))
+    else:
+        print(f"Verified {p['model']} ({p['contextWindow']:,} context)")
+
+
+if __name__ == "__main__":
+    main()

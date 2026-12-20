@@ -1,0 +1,16 @@
+{
+  "model": "muse-glimmer-1.5-30b-abliterated",
+  "release": "6e57182938fdf4a0a201d12efadef3534b8bed4d",
+  "verified_bytes": {
+    "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf": 15686273440,
+    "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf": 1883980192,
+    "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf": 1664293760,
+    "abliteration-lora.gguf": 15563232
+  },
+  "observed_binary_sha256": {
+    "llama-server": "507e73acc4ee6f87604572b1cecca52d5bcb76414e246837113f0b6432830564",
+    "libggml-hip.so": "b94cf146482f4d6af01b305c9715e91d0ac1d06b8cabce809a499fd04c253893",
+    "libllama.so": "bf3ac62ad2876e7f0b3c3fd2ac145b5107a8c0ccf154c2446e39454798e66afc",
+    "libmtmd.so": "f70ec74639031abea87b570a09bacf8e3678db4e9516760d9f63fa721a5d1d2f"
+  }
+}
