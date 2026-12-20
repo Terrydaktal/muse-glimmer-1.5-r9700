@@ -1,0 +1,9 @@
+{
+  "model": "muse-glimmer-1.5-30b-abliterated",
+  "context_tokens": 786432,
+  "original_tokens": 3229,
+  "changed_header_common_tokens": 39,
+  "pinned_header_common_tokens": 3229,
+  "continuation_tokens": 3299,
+  "follow_up_common_tokens": 3299
+}

@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import check_template
 import release
 
 
@@ -78,3 +79,33 @@ class ReleaseTests(unittest.TestCase):
         (model / lora).write_bytes(b"incorrect")
         with self.assertRaisesRegex(ValueError, "Checksum mismatch"):
             release.verify_install(p, self.root)
+
+    def test_template(self):
+        p = self.profile
+
+        def call(route, body=None):
+            if route == "/props":
+                return {
+                    "model_alias": p["model"],
+                    "default_generation_settings": {"n_ctx": p["contextWindow"]},
+                    "total_slots": 1,
+                    "modalities": {"vision": True},
+                }
+            if route == "/apply-template":
+                return {
+                    "prompt": body["chat_template_kwargs"]["current_date"]
+                    + "".join(x["content"] or "" for x in body["messages"])
+                }
+            self.assertEqual(route, "/tokenize")
+            return {"tokens": list(body["content"].encode())}
+
+        result = check_template.probe(call, p)
+        self.assertLess(
+            result["changed_header_common_tokens"], result["original_tokens"]
+        )
+        self.assertEqual(
+            result["original_tokens"], result["pinned_header_common_tokens"]
+        )
+        self.assertEqual(
+            result["continuation_tokens"], result["follow_up_common_tokens"]
+        )
