@@ -1,4 +1,5 @@
 import hashlib
+import json
 import sys
 import tempfile
 import unittest
@@ -27,6 +28,30 @@ class ReleaseTests(unittest.TestCase):
         ):
             with self.subTest(update=update), self.assertRaises(ValueError):
                 release.validate(self.profile | update)
+
+    def test_sync(self):
+        path = self.root / "configs/llama.json"
+        path.parent.mkdir()
+        other = {"port": 1000}
+        data = {
+            "other": other,
+            "glimmer": {
+                "port": 1234,
+                "client": {"preset": {"models": [{"id": "old", "reasoning": True}]}},
+            },
+        }
+        path.write_text(json.dumps(data))
+        with self.assertRaises(ValueError):
+            release.sync(self.profile, self.root)
+        self.assertEqual(json.loads(path.read_text()), data)
+        release.sync(self.profile, self.root, write=True)
+        release.sync(self.profile, self.root)
+        lock = release.read(path)
+        self.assertEqual(lock["other"], other)
+        self.assertEqual(lock["glimmer"]["port"], 1234)
+        model = lock["glimmer"]["client"]["preset"]["models"][0]
+        self.assertTrue(model["reasoning"])
+        self.assertEqual(model["contextWindow"], self.profile["contextWindow"])
 
     def test_installation(self):
         p = self.profile

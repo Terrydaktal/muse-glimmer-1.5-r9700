@@ -1,10 +1,11 @@
-"""Verify the Glimmer release and check installed files."""
+"""Verify the Glimmer release, check installed files and export model pins."""
 
 import argparse
 import hashlib
 import json
 import os
 import re
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -76,6 +77,31 @@ def validate(profile):
             raise ValueError("Invalid SHA-256 pin")
 
 
+def sync(profile, root, *, write=False):
+    """Change only fields owned here, preserving host policy and other workers."""
+    validate(profile)
+    path = root / "configs/llama.json"
+    catalog = read(path)
+    row = catalog["glimmer"]
+    models = row["client"]["preset"]["models"]
+    if len(models) != 1:
+        raise ValueError("Expected a single built-in Glimmer client preset")
+    changed = [k for k, v in profile.items() if row.get(k) != v]
+    client = {"id": profile["model"], "contextWindow": profile["contextWindow"]}
+    changed += ["client." + k for k, v in client.items() if models[0].get(k) != v]
+    if not changed:
+        return
+    if not write:
+        raise ValueError("aimgr differs on " + ", ".join(changed))
+    row.update(profile)
+    models[0].update(client)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as tmp:
+        json.dump(catalog, tmp, ensure_ascii=False, indent=2)
+        tmp.write("\n")
+    os.chmod(tmp.name, path.stat().st_mode & 0o777)
+    os.replace(tmp.name, path)
+
+
 def verify_install(profile, root):
     validate(profile)
     models = root / "models" / profile["weights"]
@@ -113,13 +139,27 @@ def verify_install(profile, root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--aimgr",
+        type=Path,
+        help="Check the manager's packaged model pins against this release.",
+    )
+    parser.add_argument(
+        "--sync",
+        action="store_true",
+        help="Update the model pins in the specified aimgr checkout.",
+    )
+    parser.add_argument(
         "--installed",
         type=Path,
         help="Verify an installed Muse directory and print a JSON receipt.",
     )
     args = parser.parse_args()
+    if args.sync and not args.aimgr:
+        parser.error("--sync requires --aimgr")
     p = read(PROFILE)
     validate(p)
+    if args.aimgr:
+        sync(p, args.aimgr, write=args.sync)
     if args.installed:
         print(json.dumps(verify_install(p, args.installed), indent=2))
     else:
