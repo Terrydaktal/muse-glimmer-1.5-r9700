@@ -51,10 +51,12 @@ The last command checks the packaged copy in `aimgr/configs/llama.json`, includi
 
 ## Verify an installed worker
 
+Pass the chat root `/mnt/ai-nvme/chat/` to the verifier. Model weights live in `models/Muse-Glimmer-1.5-30B-INT4-Q4_K/` under that root. The verifier locates the pinned build under `/mnt/ai-nvme/chat/engines/llama.cpp/muse-glimmer-1.5-r9700/releases/<revision>/`. The installed service mounts the build directly.
+
 On the AI host, run the following from a copy of this repository. The verifier reads about 19.25 GB, checks all four GGUF hashes and inspects the HIP build settings. It prints file sizes and observed binary fingerprints as JSON. Those binary hashes describe the measured build and can vary across toolchains.
 
 ```sh
-python3 tools/release.py --installed /mnt/ai-nvme/llm/muse-glimmer
+python3 tools/release.py --installed /mnt/ai-nvme/chat
 ```
 
 With Glimmer already running, `python3 tools/check_template.py` uses the worker's loopback port 8085. Pass `--port` for a different local forwarding port. It reads `/props`, calls `/apply-template` and `/tokenize` on synthetic messages, and prints JSON. It never starts a worker or requests generation.

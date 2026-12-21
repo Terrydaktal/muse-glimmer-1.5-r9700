@@ -113,7 +113,7 @@ def verify_install(profile, root):
             if hashlib.file_digest(f, "sha256").hexdigest() != digest:
                 raise ValueError(f"Checksum mismatch for {name}")
             sizes[name] = os.fstat(f.fileno()).st_size
-    build = root / "runtime/releases" / profile["release"] / "build"
+    build = root / "engines/llama.cpp/muse-glimmer-1.5-r9700/releases" / profile["release"] / "build"
     cache = (build / "CMakeCache.txt").read_text()
     for key, value in {
         "CMAKE_BUILD_TYPE": "Release",

@@ -15,7 +15,8 @@ class ReleaseTests(unittest.TestCase):
         self.profile = release.read(release.PROFILE)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name) / "chat"
+        self.root.mkdir()
 
     def test_pins(self):
         release.validate(self.profile)
@@ -63,7 +64,7 @@ class ReleaseTests(unittest.TestCase):
         p["lora"]["sha256"] = hashlib.sha256(lora.encode()).hexdigest()
         for name in [*p["files"], lora]:
             (model / name).write_bytes(name.encode())
-        build = self.root / "runtime/releases" / p["release"] / "build"
+        build = self.root / "engines/llama.cpp/muse-glimmer-1.5-r9700/releases" / p["release"] / "build"
         (build / "bin").mkdir(parents=True)
         for name in ("llama-server", "libllama.so", "libmtmd.so", "libggml-hip.so"):
             (build / "bin" / name).write_bytes(b"fixture")
