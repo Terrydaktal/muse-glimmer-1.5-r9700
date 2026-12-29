@@ -201,6 +201,19 @@ def verify_install(profile, root, *, parser_backport=None):
     }
 
 
+def candidate(profile):
+    """Keep the installed weights, context, drafter and toolchain fixed during an engine trial."""
+    update = read(ROOT / "configs/candidate.json")
+    if (
+        set(update) != {"release", "source_sha256", "image"}
+        or update["image"] != profile["image"]
+    ):
+        raise ValueError("Candidate may only change the pinned engine source")
+    result = profile | update
+    validate(result)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -229,12 +242,23 @@ def main():
         action="store_true",
         help="Verify the previous snapshot-only build for rollback.",
     )
+    group.add_argument(
+        "--candidate",
+        action="store_true",
+        help="Check the staged upstream engine instead of the active release.",
+    )
     args = parser.parse_args()
     if args.previous and (args.sync or args.aimgr):
         parser.error("Use --previous with --installed to check the rollback files")
+    if args.candidate and args.sync:
+        parser.error(
+            "Promote the candidate in configs/glimmer.json before syncing the manager"
+        )
     if args.sync and not args.aimgr:
         parser.error("--sync requires --aimgr")
     p = read(PROFILE)
+    if args.candidate:
+        p = candidate(p)
     validate(p)
     parser_backport = args.parser_backport or (
         not args.previous and p["release"] == PARSER_BASE

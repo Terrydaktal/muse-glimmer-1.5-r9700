@@ -38,6 +38,29 @@ python3 tools/release.py --installed /mnt/ai-nvme/chat
 
 The first command checks the package and model pins. The second verifies files on the AI host after building. The parser build has its own release directory ending in `-e4d9f1d1bb468b0f`. These checks leave the running worker and its snapshot directory alone. Use `--previous --installed /mnt/ai-nvme/chat` to verify the rollback build ending in `-5fa3f00f2d1bcaea`.
 
+## Earlier full-engine trial before parser promotion
+
+The [candidate](configs/candidate.json) pins llama.cpp `fea8bb72` with the same build image, model, LoRA, projector, draft, context setting and session patch. The manager disables prompt hints for that specific source digest so constrained tools keep their existing prompt tokens. Give this build a separate snapshot namespace. The live release remains pinned above.
+
+On 23 December 2026 the R9700 produced the following [measurements](benchmarks/results/upstream-20261223.json). Each row used the same six cold prompts, 256 generated tokens per prompt and xhigh reasoning. The medians include short and longer prompts. Each change-removal row starts from the full candidate.
+
+| Build | Median prefill tok/s | Median decode tok/s | Draft acceptance |
+|---|---:|---:|---:|
+| Installed | 1,161 | 146.3 | 64% |
+| Installed plus parser commits `5e6424e` and `12e4ac3` | 1,173 | 146.5 | 64% |
+| Full candidate | 1,150 | 144.7 | 64% |
+| Without DFlash2 graph change `58b4833a` | 1,159 | 146.9 | 64% |
+| Without GLU reuse `fea8bb72` | 1,160 | 147.9 | 64% |
+| Without HIP upload batching `7106eda` | 1,167 | 147.5 | 64% |
+
+The six response hashes matched on every build. These single passes provide no evidence of a speedup. The installed, parser-only and full builds preserved five tool prompt hashes and streamed valid multiline arguments. Each restored 4,769 of 4,771 input tokens after a restart. The parser-only and full builds also read both colours correctly across a tool and two images. The 786,432-token limit was configured but not stress-tested. The full upstream build was excluded from promotion.
+
+Time to readiness ranged from 3.67 to 3.78 seconds on these warmed file caches. Disabling the GLU change increased sampled peak device use by about 80 MiB on this pair of trials. Sampling covers the whole device and the compared runs also differ in workload duration. The result does not establish a change to context capacity.
+
+Radiance 2.13.0's converter requires a safetensors target to merge a drafter. It rejected this GGUF target with the separate DFlash2 draft both with and without the LoRA. This prevents a like-for-like Radiance comparison with the current assets.
+
+To repeat the comparison, use `python3 tools/release.py --candidate` to check the pins. Add `--installed /mnt/ai-nvme/chat` on the AI host to check the staged engine and weights. On a private single-slot server with an empty store run `python3 tools/qualify_upstream.py --port 18085`. The probe sends synthetic requests, assembles tool argument fragments without executing them, and emits counts and hashes as JSON. Compare the hashes across builds. For promotion, update the engine pins in the main profile and follow the release steps below.
+
 ## Session persistence
 
 The manager mounts one private directory per compatible deployment at
@@ -58,6 +81,8 @@ snapshots, so the final event can take longer on large contexts.
 patches/session-snapshots.patch       Snapshot-only patch for the previous build and upstream trial
 patches/muse-parser-snapshots.patch   Production channel parser and session capture on the same source
 configs/glimmer.json           Model, engine and artifact pins
+configs/candidate.json         Staged source digest and build image
+tools/qualify_upstream.py      Synthetic cold decode and streamed tool checks
 tools/release.py               Validate pins, compare or update aimgr, check installed files
 tools/check_template.py        Verify the live model and compare token prefixes
 tests/test_release.py          Offline profile, export, build and tokenizer tests
@@ -67,7 +92,7 @@ benchmarks/results/            Installation and template verification receipts
 
 ## Verify the source
 
-Use Python 3.12 or newer. Both tools use only the standard library. Run from this repository with the manager checkout in `../aimgr`.
+Use Python 3.12 or newer. The verification tools use only the Python standard library. Run from this repository with the manager checkout in `../aimgr`.
 
 ```sh
 python3 tools/release.py

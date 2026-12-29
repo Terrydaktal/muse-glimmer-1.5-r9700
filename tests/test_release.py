@@ -7,6 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import check_template
+import qualify_upstream
 import release
 
 
@@ -31,6 +32,18 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(update=update), self.assertRaises(ValueError):
                 release.validate(self.profile | update)
 
+    def test_candidate_isolates_engine_build(self):
+        original = self.profile | {
+            "release": "6e57182938fdf4a0a201d12efadef3534b8bed4d",
+            "source_sha256": "6ab380806abbfd6ccf2f09ea61f554b7a47ea24e2b4073d9e12c8ede867e8184",
+        }
+        trial = release.candidate(original)
+        self.assertEqual(
+            {k for k in trial if trial[k] != original[k]}, {"release", "source_sha256"}
+        )
+        self.assertNotEqual(release.engine_build(trial), release.engine_build(original))
+        self.assertEqual(release.candidate(trial), trial)
+
     def test_parser_backport_is_pinned_and_isolated(self):
         p = self.profile
         build = release.engine_build(p, parser_backport=True)
@@ -41,7 +54,7 @@ class ReleaseTests(unittest.TestCase):
             release.PARSER_BASE + "-5fa3f00f2d1bcaea",
         )
         with self.assertRaisesRegex(ValueError, "original llama.cpp"):
-            release.engine_build(p | {"release": "0" * 40}, parser_backport=True)
+            release.engine_build(release.candidate(p), parser_backport=True)
         directory = self.root / "configs/engine-patches"
         directory.mkdir(parents=True)
         pin = {
@@ -58,6 +71,19 @@ class ReleaseTests(unittest.TestCase):
         patch.write_bytes(b"wrong")
         with self.assertRaisesRegex(ValueError, "pinned parser"):
             release.check_parser_package(p, self.root)
+
+    def test_streamed_tool_comparison(self):
+        evidence = release.ROOT / "benchmarks/results/upstream-20261223.json"
+        data = json.loads(evidence.read_bytes())
+        for key in ("old", "parser-mix", "new"):
+            qualify_upstream.check(data[key])
+            for name, tool in data[key]["tools"].items():
+                self.assertEqual(
+                    tool["prompt_hash"], data["old"]["tools"][name]["prompt_hash"]
+                )
+        data["new"]["tools"]["parallel"]["count"] = 1
+        with self.assertRaises(ValueError):
+            qualify_upstream.check(data["new"])
 
     def test_sync(self):
         path = self.root / "configs/llama.json"
