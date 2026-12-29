@@ -31,6 +31,34 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(update=update), self.assertRaises(ValueError):
                 release.validate(self.profile | update)
 
+    def test_parser_backport_is_pinned_and_isolated(self):
+        p = self.profile
+        build = release.engine_build(p, parser_backport=True)
+        self.assertEqual(build, release.PARSER_BASE + "-e4d9f1d1bb468b0f")
+        self.assertEqual(build, release.engine_build(p))
+        self.assertEqual(
+            release.engine_build(p, parser_backport=False),
+            release.PARSER_BASE + "-5fa3f00f2d1bcaea",
+        )
+        with self.assertRaisesRegex(ValueError, "original llama.cpp"):
+            release.engine_build(p | {"release": "0" * 40}, parser_backport=True)
+        directory = self.root / "configs/engine-patches"
+        directory.mkdir(parents=True)
+        pin = {
+            "source": p["source_sha256"],
+            "sha256": release.PARSER_SHA256,
+            "patch": release.PARSER_PATCH,
+        }
+        (directory / "llama.json").write_text(json.dumps({p["release"]: pin}))
+        patch = directory / release.PARSER_PATCH
+        patch.write_bytes(
+            (release.ROOT / "patches" / release.PARSER_PATCH).read_bytes()
+        )
+        release.check_parser_package(p, self.root)
+        patch.write_bytes(b"wrong")
+        with self.assertRaisesRegex(ValueError, "pinned parser"):
+            release.check_parser_package(p, self.root)
+
     def test_sync(self):
         path = self.root / "configs/llama.json"
         path.parent.mkdir()

@@ -19,10 +19,29 @@ This repository defines the 30B Muse Glimmer 1.5 deployment on the AMD Radeon AI
 
 The [release profile](configs/glimmer.json) records immutable source revisions and SHA-256 hashes. Model files, compiled libraries and chat content stay out of Git. The original model, adapter and engine terms apply to their respective artifacts.
 
+## Production parser and snapshots
+
+The [production parser build](benchmarks/results/parser-backport-20261223.json) keeps llama.cpp `6e571829` and the session snapshot changes. It brings in token-aware Muse channel parsing from `5e6424e` and the dialect and reasoning-cap handling from `12e4ac3`. This isolates the parser from the full engine update. The combined patch applies directly to the pristine pinned source and already contains the snapshot patch.
+
+On the R9700, six generated responses and five rendered tool prompts matched the installed release by hash. The worker restored 4,769 prompt tokens after a restart. Recorded streams passed the gateway, desktop, relay and Opsec checks. The configured window remains 786,432 tokens. The restart check passed. The near-limit run was stopped early, so full capacity remains untested. The parser build has a separate disk cache identity. The previous snapshots remain available for rollback.
+
+In a second comparison on fresh workers, median decode measured 148.91 tok/s on the installed build and 148.96 tok/s with the parser changes. Median prefill measured 1,135.19 and 1,148.90 tok/s respectively. Draft acceptance was 64% on both. Each worker ran six cold prompts of 1,024, 4,096 and 8,192 tokens, twice per size, with 256 generated tokens per request. The sample supports keeping the parser changes without a claim of higher throughput.
+
+Use the matching aimgr checkout with the parser patch already pinned in
+`configs/engine-patches/llama.json`. Run the first check where both repositories
+are available and the second on the AI host.
+
+```sh
+python3 tools/release.py --aimgr /path/to/aimgr
+python3 tools/release.py --installed /mnt/ai-nvme/chat
+```
+
+The first command checks the package and model pins. The second verifies files on the AI host after building. The parser build has its own release directory ending in `-e4d9f1d1bb468b0f`. These checks leave the running worker and its snapshot directory alone. Use `--previous --installed /mnt/ai-nvme/chat` to verify the rollback build ending in `-5fa3f00f2d1bcaea`.
+
 ## Session persistence
 
 The manager mounts one private directory per compatible deployment at
-`AIMGR_CACHE_DIR`. The [session patch](patches/session-snapshots.patch) uses the
+`AIMGR_CACHE_DIR`. The [production patch](patches/muse-parser-snapshots.patch) uses the
 native prompt cache to save target and draft state, tokens and checkpoints
 after a labelled completion. A new process compares the engine compatibility
 ID and token prefix before restoring. Each successful replacement retires
@@ -36,7 +55,8 @@ snapshots, so the final event can take longer on large contexts.
 ## Repository layout
 
 ```text
-patches/session-snapshots.patch       Session persistence for llama.cpp
+patches/session-snapshots.patch       Snapshot-only patch for the previous build and upstream trial
+patches/muse-parser-snapshots.patch   Production channel parser and session capture on the same source
 configs/glimmer.json           Model, engine and artifact pins
 tools/release.py               Validate pins, compare or update aimgr, check installed files
 tools/check_template.py        Verify the live model and compare token prefixes

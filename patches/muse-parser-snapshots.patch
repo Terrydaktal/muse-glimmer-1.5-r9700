@@ -1,0 +1,2691 @@
+Muse Glimmer parser and session snapshots on llama.cpp 6e571829
+Parser changes from ggml-org/llama.cpp commits 5e6424e and 12e4ac3
+Original authors and licence as in the upstream MIT distribution.
+
+diff --git a/common/chat.cpp b/common/chat.cpp
+index 6420652..51358a5 100644
+--- a/common/chat.cpp
++++ b/common/chat.cpp
+@@ -1447,193 +1447,42 @@ static json common_chat_extra_context() {
+     return ctx;
+ }
+ 
+-static common_chat_params common_chat_params_init_lfm2_tokens(const common_chat_template & tmpl, const autoparser::generation_params & inputs) {
+-    return common_chat_params_init_lfm2(tmpl, inputs, /* tool_list_tokens = */ true);
+-}
+-
+-static common_chat_params common_chat_params_init_lfm2_5(const common_chat_template & tmpl, const autoparser::generation_params & inputs) {
+-    return common_chat_params_init_lfm2(tmpl, inputs, /* tool_list_tokens = */ false);
+-}
+-
+-// Pick the dedicated handler for a template from its source, or null for the autoparser.
++// Pick the dedicated dialect for a template, or null for the autoparser.
+ // Order matters: the first match wins, and later checks assume the earlier ones did not match.
+-static common_chat_params_init_fn common_chat_template_detect_params_init(const std::string & src) {
+-    if (src.find("You are Apertus 1.5 Omni") != std::string::npos &&
+-        src.find("<|inner_prefix|>") != std::string::npos &&
+-        src.find("<|tools_prefix|>") != std::string::npos) {
+-        LOG_DBG("Using specialized template: Apertus 1.5\n");
+-        return common_chat_params_init_apertus_1_5;
+-    }
+-
+-    // Ministral/Mistral Large 3 - uses special reasoning structure fixes, can't use autoparser
+-    // Note: Mistral Small 3.2 uses [CALL_ID] which Ministral doesn't have, so we can distinguish them
+-    if (src.find("[SYSTEM_PROMPT]") != std::string::npos && src.find("[TOOL_CALLS]") != std::string::npos &&
+-        src.find("[ARGS]") != std::string::npos && src.find("[CALL_ID]") == std::string::npos) {
+-        LOG_DBG("Using specialized template: Ministral/Magistral Large 3\n");
+-        return common_chat_params_init_ministral_3;
+-    }
+-
+-    // LLM-jp-4.1 - GPT-OSS dialect (spaces after special tokens, <|end|>-separated parallel calls)
+-    if (src.find("chat_format=llm-jp-harmony-v1") != std::string::npos) {
+-        LOG_DBG("Using specialized template: LLM-jp Harmony v1\n");
+-        return common_chat_params_init_llm_jp_harmony;
+-    }
+-
+-    // Harmony XML tool calls, checked before the GPT-OSS JSON calls
+-    if (src.find("<|channel|>") != std::string::npos && src.find("<|constrain|>xml") != std::string::npos &&
+-        src.find("rfl:parameter") != std::string::npos) {
+-        LOG_DBG("Using specialized template: Harmony XML\n");
+-        return common_chat_params_init_harmony_xml;
+-    }
+-
+-    // GPT-OSS - has unique channel-based structure that needs dedicated handler
+-    if (src.find("<|channel|>") != std::string::npos) {
+-        LOG_DBG("Using specialized template: GPT-OSS\n");
+-        return common_chat_params_init_gpt_oss;
+-    }
+-
+-    // Muse Spark shares the Muse recipient protocol and adds a commentary recipient.
+-    if (src.find("to=commentary") != std::string::npos && src.find("<|eom|>") != std::string::npos) {
+-        LOG_DBG("Using specialized template: Muse Spark\n");
+-        return common_chat_params_init_muse_spark;
+-    }
+-
+-    // Muse Glimmer format using " to=<recipient>" recipients and <|eom|>/<|eot|> message terminators.
+-    if (src.find("<atem:function_calls>") != std::string::npos && src.find("<|eom|>") != std::string::npos) {
+-        LOG_DBG("Using specialized template: Muse Glimmer\n");
+-        return common_chat_params_init_muse_glimmer;
+-    }
+-
+-    // Olala: <|channel_start|>{analysis,final,tools}<|content|>...<|channel_end|>, XML tool calls with JSON arguments
+-    if (src.find("<|channel_start|>") != std::string::npos && src.find("<toolcalls>") != std::string::npos) {
+-        LOG_DBG("Using specialized template: Olala\n");
+-        return common_chat_params_init_olala;
+-    }
+-
+-    // Functionary v3.2 - uses recipient-based format with >>>recipient\n{content}
+-    // Detection: template has ">>>all" for content and ">>>" prefix for tool calls
+-    if (src.find(">>>all") != std::string::npos && src.find(">>>${recipient}") != std::string::npos) {
+-        LOG_DBG("Using specialized template: Functionary v3.2\n");
+-        return common_chat_params_init_functionary_v3_2;
+-    }
+-
+-    // Kimi K2 Thinking - uses unique tool call ID format: functions.<name>:<index>
+-    // Detection: template has "<|tool_calls_section_begin|>" and "functions." prefix in tool call IDs
+-    if (src.find("<|tool_calls_section_begin|>") != std::string::npos &&
+-        src.find("<|tool_call_begin|>") != std::string::npos) {
+-        LOG_DBG("Using specialized template: Kimi K2 Thinking\n");
+-        return common_chat_params_init_kimi_k2;
+-    }
+-
+-    // Kimi K3 - the <|open|>/<|close|>/<|end_of_msg|> markers are unique to it
+-    if (src.find("<|open|>") != std::string::npos && src.find("<|close|>") != std::string::npos &&
+-        src.find("<|end_of_msg|>") != std::string::npos) {
+-        LOG_DBG("Using specialized template: Kimi K3\n");
+-        return common_chat_params_init_kimi_k3;
+-    }
+-
+-    // K2 Horizon - <|ifm|im_start|> turns, <ifm|think*> reasoning picked by reasoning_effort and
+-    // <ifm|tool_calls> sections; the three think tag pairs defeat the autoparser's reasoning detection
+-    if (src.find("<|ifm|im_start|>") != std::string::npos &&
+-        src.find("<ifm|tool_calls>") != std::string::npos) {
+-        LOG_DBG("Using specialized template: K2 Horizon\n");
+-        return common_chat_params_init_k2_horizon;
+-    }
+-
+-    // Ling 3.0 / Bailing V3 - <role>X</role> sections with <arg_key>/<arg_value> tagged
+-    // tool calls. <role> sections are unique to this family among the tagged-arg templates.
+-    if (src.find("<role>ASSISTANT</role>") != std::string::npos &&
+-        src.find("<arg_key>") != std::string::npos) {
+-        LOG_DBG("Using specialized template: Ling 3.0 (Bailing V3)\n");
+-        return common_chat_params_init_ling3;
+-    }
+-
+-    // Cohere2 MoE / North Code - marker-wrapped format with <|START_TEXT|> content and
+-    // <|START_ACTION|> JSON tool calls. <|START_TEXT|> is unique to this template (the older
+-    // Command-R templates use <|START_RESPONSE|>).
+-    if (src.find("<|START_TEXT|>") != std::string::npos &&
+-        src.find("<|START_ACTION|>") != std::string::npos) {
+-        LOG_DBG("Using specialized template: Cohere2 MoE\n");
+-        return common_chat_params_init_cohere2moe;
+-    }
+-
+-    if (is_lfm2_template(src)) {
+-        LOG_DBG("Using specialized template: LFM2\n");
+-        return common_chat_params_init_lfm2_tokens;
+-    }
+-
+-    // LFM2.5 format detection: template uses plain "List of tools: [...]" with no special tokens
+-    if (src.find("List of tools: ") != std::string::npos &&
+-        src.find("<|tool_list_start|>") == std::string::npos) {
+-        LOG_DBG("Using specialized template: LFM2.5\n");
+-        return common_chat_params_init_lfm2_5;
+-    }
+-
+-    // GigaChatV3 format detection
+-    if (src.find("<|role_sep|>") != std::string::npos &&
+-        src.find("<|message_sep|>") != std::string::npos &&
+-        src.find("<|function_call|>") == std::string::npos) {
+-        LOG_DBG("Using specialized template: GigaChatV3\n");
+-        return common_chat_params_init_gigachat_v3;
+-    }
+-
+-    // MiniMax-M3: the namespace token "]<]minimax[>[" collides with the autoparser's
+-    // markup delimiters, so detect the template and use a dedicated parser.
+-    if (src.find("]<]minimax[>[") != std::string::npos &&
+-        src.find("<tool_call>") != std::string::npos &&
+-        src.find("<invoke name=") != std::string::npos) {
+-        LOG_DBG("Using specialized template: MiniMax-M3\n");
+-        return common_chat_params_init_minimax_m3;
+-    }
+-
+-    // DeepSeek V3.2/V4 format detection: template defines dsml_token and uses it for tool calls.
+-    // The template source contains the token as a variable assignment, not as a literal in markup.
+-    // V3.2 names the tool call block "function_calls", V4 names it "tool_calls".
+-    // V4.1 tag names have a leading space and its template does not name the dsml_token variable.
+-    if ((src.find("dsml_token") != std::string::npos &&
+-         src.find("DSML") != std::string::npos &&
+-         (src.find("function_calls") != std::string::npos ||
+-          src.find("tool_calls") != std::string::npos)) ||
+-        src.find("｜DSML｜ calls>") != std::string::npos) {
+-        LOG_DBG("Using specialized template: DeepSeek V3.2/V4/V4.1\n");
+-        return common_chat_params_init_deepseek_v3_2;
+-    }
+-
+-    // Gemma4 format detection
+-    if (src.find("'<|tool_call>call:'") != std::string::npos) {
+-        LOG_DBG("Using specialized template: Gemma4\n");
+-        return common_chat_params_init_gemma4;
+-    }
+-
+-    // MiniCPM5 - XML tool calls with <function name="..."><param name="...">...</param></function>
+-    if (src.find("Tool usage guidelines:") != std::string::npos &&
+-        src.find("<function name=\"") != std::string::npos &&
+-        src.find("<param name=\"") != std::string::npos) {
+-        LOG_DBG("Using specialized template: MiniCPM5\n");
+-        return common_chat_params_init_minicpm5;
+-    }
+-
+-    // TranslateGemma - user content must follow a custom schema with language codes
+-    if (src.find("[source_lang_code]") != std::string::npos &&
+-        src.find("[target_lang_code]") != std::string::npos) {
+-        LOG_DBG("Using specialized template: TranslateGemma\n");
+-        return common_chat_params_init_translate_gemma;
+-    }
+-
+-    // Qwen3-Coder XML tool calls, also used by Nemotron Nano 3, Qwen3.5 and StepFun-3.5-Flash
+-    if (src.find("<tool_call>") != std::string::npos &&
+-        src.find("<function=") != std::string::npos &&
+-        src.find("<parameter=") != std::string::npos &&
+-        // Exclude models that don't use \n between tags
+-        src.find("'<tool_call><function=' ~ tool_call.name ~ '>'") == std::string::npos) {
+-        LOG_DBG("Using specialized template: Qwen3-Coder\n");
+-        return common_chat_params_init_qwen3_coder;
+-    }
++static std::unique_ptr<common_chat_dialect> common_chat_template_detect_dialect(const common_chat_template & tmpl) {
++    using common_chat_dialect_fn = std::unique_ptr<common_chat_dialect> (*)(const common_chat_template &);
++    static const common_chat_dialect_fn dialects[] = {
++        common_chat_dialect_apertus_1_5,
++        common_chat_dialect_ministral_3,
++        common_chat_dialect_llm_jp_harmony,
++        common_chat_dialect_harmony_xml,
++        common_chat_dialect_gpt_oss,
++        common_chat_dialect_muse,
++        common_chat_dialect_olala,
++        common_chat_dialect_functionary_v3_2,
++        common_chat_dialect_kimi_k2,
++        common_chat_dialect_kimi_k3,
++        common_chat_dialect_k2_horizon,
++        common_chat_dialect_ling3,
++        common_chat_dialect_cohere2moe,
++        common_chat_dialect_lfm2,
++        common_chat_dialect_gigachat_v3,
++        common_chat_dialect_minimax_m3,
++        common_chat_dialect_deepseek_v3_2,
++        common_chat_dialect_gemma4,
++        common_chat_dialect_minicpm5,
++        common_chat_dialect_translate_gemma,
++        common_chat_dialect_qwen3_coder,
++        common_chat_dialect_inkling,
++    };
+ 
+-    // Inkling 1 and 2
+-    if (is_inkling_template(src)) {
+-        LOG_DBG("Using specialized template: Inkling\n");
+-        return common_chat_params_init_inkling;
++    for (auto fn : dialects) {
++        if (auto dialect = fn(tmpl)) {
++            if (dialect->name()) {
++                LOG_DBG("Using specialized template: %s\n", dialect->name());
++            }
++            return dialect;
++        }
+     }
+ 
+     return nullptr;
+@@ -1651,8 +1500,9 @@ common_chat_template::common_chat_template(const std::string & src, const std::s
+     this->caps = jinja::caps_get(prog);
+     // LOG_INF("%s: caps:\n%s\n", __func__, this->caps.to_string().c_str());
+ 
+-    this->params_init = common_chat_template_detect_params_init(this->src);
+-    if (this->params_init) {
++    this->dialect = common_chat_template_detect_dialect(*this);
++    if (this->dialect) {
++        this->dialect->adjust_caps(this->caps);
+         return;
+     }
+ 
+@@ -1671,15 +1521,6 @@ common_chat_template::~common_chat_template() = default;
+ common_chat_template::common_chat_template(common_chat_template &&) = default;
+ common_chat_template & common_chat_template::operator=(common_chat_template &&) = default;
+ 
+-std::optional<common_chat_params> common_chat_try_specialized_template(
+-        const common_chat_template &          tmpl,
+-        const autoparser::generation_params & params) {
+-    if (!tmpl.params_init) {
+-        return std::nullopt;
+-    }
+-    return tmpl.params_init(tmpl, params);
+-}
+-
+ static common_chat_params common_chat_templates_apply_jinja(const struct common_chat_templates *        tmpls,
+                                                             const struct common_chat_templates_inputs & inputs) {
+     autoparser::generation_params params;
+@@ -1789,8 +1630,8 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
+         return data;
+     }
+ 
+-    if (auto result = common_chat_try_specialized_template(tmpl, params)) {
+-        return *result;
++    if (tmpl.dialect) {
++        return tmpl.dialect->init(tmpl, params);
+     }
+ 
+     if (!tmpl.analysis) {
+diff --git a/common/chat.h b/common/chat.h
+index e4e4aaf..d70a609 100644
+--- a/common/chat.h
++++ b/common/chat.h
+@@ -13,6 +13,7 @@
+ #include <chrono>
+ #include <functional>
+ #include <map>
++#include <memory>
+ #include <string>
+ #include <vector>
+ 
+@@ -28,9 +29,19 @@ struct autoparser;
+ struct common_chat_params;
+ struct common_chat_template;
+ 
+-// Builds the prompt and parser for a template that has a dedicated handler (see common/parsers)
+-using common_chat_params_init_fn = common_chat_params (*)(const common_chat_template & tmpl,
+-                                                          const autoparser::generation_params & inputs);
++// Base class for dedicated chat template dialects (see common/parsers).
++struct common_chat_dialect {
++    virtual ~common_chat_dialect() = default;
++
++    virtual const char * name() const = 0;
++
++    virtual common_chat_params init(
++            const common_chat_template & tmpl,
++            const autoparser::generation_params & inputs) const = 0;
++
++    // Adjusts inferred template capabilities when a template does not encode them directly.
++    virtual void adjust_caps(chat_template_caps & /* caps */) const {}
++};
+ 
+ struct common_chat_tool_call {
+     std::string name;
+@@ -63,10 +74,10 @@ struct common_chat_template {
+     std::string eos_tok;
+     std::string src;
+     chat_template_caps caps;
+-    // Dedicated handler picked once from the source, null when the differential autoparser is used
+-    common_chat_params_init_fn params_init = nullptr;
++    // Dedicated dialect picked once from the template, null when the differential autoparser is used
++    std::unique_ptr<common_chat_dialect> dialect;
+ 
+-    // Differential analysis, run once here when there is no dedicated handler. Null when there
++    // Differential analysis, run once here when there is no dedicated dialect. Null when there
+     // is one, or when the analysis failed, in which case analysis_error says why.
+     std::unique_ptr<autoparser::autoparser> analysis;
+     std::string analysis_error;
+@@ -522,10 +533,6 @@ std::string common_chat_template_generation_prompt(
+     const common_chat_template &          tmpl,
+     const autoparser::generation_params & inputs);
+ 
+-std::optional<common_chat_params> common_chat_try_specialized_template(
+-        const common_chat_template &          tmpl,
+-        const autoparser::generation_params & params);
+-
+ 
+ // specialized per-task preset
+ struct common_chat_prompt_preset {
+diff --git a/common/jinja/caps.cpp b/common/jinja/caps.cpp
+index 1f967da..8290927 100644
+--- a/common/jinja/caps.cpp
++++ b/common/jinja/caps.cpp
+@@ -28,12 +28,34 @@ void caps_apply_preserve_reasoning(jinja::context & ctx, bool enabled) {
+     ctx.set_val("drop_thinking",             mk_val<value_bool>(!enabled));
+ }
+ 
++static const char * const reasoning_effort_candidates[] = {
++    "none", "minimal", "low", "medium", "high", "xhigh", "max"
++};
++
+ void caps_apply_reasoning_effort(jinja::context & ctx, const std::string & effort) {
+     value var = mk_val<value_string>(effort); // bind to the same value for stats
+     ctx.set_val("reasoning_effort",   var);
+     ctx.set_val("reasoning_strength", var);
+ }
+ 
++void caps_set_reasoning_effort_levels(caps & c, const std::vector<std::string> & levels) {
++    c.supports_reasoning_effort = !levels.empty();
++    c.reasoning_effort_levels   = levels;
++    c.reasoning_effort_rejected.clear();
++    if (levels.empty()) {
++        return;
++    }
++    for (const std::string level : reasoning_effort_candidates) {
++        // "none" also turns thinking off, so the server does not answer it with an error
++        if (level == "none") {
++            continue;
++        }
++        if (std::find(levels.begin(), levels.end(), level) == levels.end()) {
++            c.reasoning_effort_rejected.push_back(level);
++        }
++    }
++}
++
+ static void caps_try_execute(jinja::program & prog,
+                              const caps_json_fn & messages_fn,
+                              const caps_ctx_fn & ctx_fn,
+@@ -593,8 +615,6 @@ caps caps_get(jinja::program & prog) {
+     if (result.supports_reasoning_effort) {
+         JJ_DEBUG("%s\n", ">>> Running capability check: reasoning effort levels");
+ 
+-        static const std::vector<std::string> candidates = { "none", "minimal", "low", "medium", "high", "xhigh", "max" };
+-
+         // renders a single user turn with the given effort, nothing when the template raises
+         const auto render = [&](const std::string & effort) {
+             std::optional<std::string> rendered;
+@@ -628,7 +648,7 @@ caps caps_get(jinja::program & prog) {
+         const auto unknown = render("REASONING_EFFORT_UNKNOWN");
+         std::vector<std::string> renders;
+         std::vector<std::string> rejected;
+-        for (const auto & level : candidates) {
++        for (const std::string level : reasoning_effort_candidates) {
+             const auto rendered = render(level);
+             if (!rendered) {
+                 // "none" also turns thinking off, so the server does not answer it with an error
+diff --git a/common/jinja/caps.h b/common/jinja/caps.h
+index f231309..21b20cb 100644
+--- a/common/jinja/caps.h
++++ b/common/jinja/caps.h
+@@ -41,6 +41,8 @@ struct caps {
+ 
+ caps caps_get(jinja::program & prog);
+ 
++void caps_set_reasoning_effort_levels(caps & c, const std::vector<std::string> & levels);
++
+ void caps_apply_preserve_reasoning(jinja::context & ctx, bool enabled);
+ void caps_apply_reasoning_effort(jinja::context & ctx, const std::string & effort);
+ 
+diff --git a/common/parsers/apertus.cpp b/common/parsers/apertus.cpp
+index 974d968..6de799f 100644
+--- a/common/parsers/apertus.cpp
++++ b/common/parsers/apertus.cpp
+@@ -55,9 +55,19 @@ static json apertus_1_5_adjust_messages(const json & messages) {
+ // Apertus 1.5 format:
+ // - reasoning: <|inner_prefix|>{reasoning}<|inner_suffix|>
+ // - tool calls: <|tools_prefix|>[{"function_name": { ... }}]<|tools_suffix|>
+-common_chat_params common_chat_params_init_apertus_1_5(
+-        const common_chat_template &          tmpl,
+-        const autoparser::generation_params & inputs) {
++namespace {
++
++struct apertus_1_5_dialect final : common_chat_dialect {
++    const char * name() const override { return "Apertus 1.5"; }
++
++    common_chat_params init(
++            const common_chat_template & tmpl,
++            const autoparser::generation_params & inputs) const override;
++};
++
++common_chat_params apertus_1_5_dialect::init(
++        const common_chat_template & tmpl,
++        const autoparser::generation_params & inputs) const {
+     static const std::string ASSISTANT_START = "<|assistant_start|>";
+     static const std::string INNER_START     = "<|inner_prefix|>";
+     static const std::string INNER_END       = "<|inner_suffix|>";
+@@ -169,3 +179,15 @@ common_chat_params common_chat_params_init_apertus_1_5(
+ 
+     return data;
+ }
++
++} // namespace
++
++std::unique_ptr<common_chat_dialect> common_chat_dialect_apertus_1_5(const common_chat_template & tmpl) {
++    const auto & src = tmpl.source();
++    if (src.find("You are Apertus 1.5 Omni") != std::string::npos &&
++        src.find("<|inner_prefix|>") != std::string::npos &&
++        src.find("<|tools_prefix|>") != std::string::npos) {
++        return std::make_unique<apertus_1_5_dialect>();
++    }
++    return nullptr;
++}
+diff --git a/common/parsers/cohere2moe.cpp b/common/parsers/cohere2moe.cpp
+index 40e851a..59f0e23 100644
+--- a/common/parsers/cohere2moe.cpp
++++ b/common/parsers/cohere2moe.cpp
+@@ -16,8 +16,19 @@
+ // parser literal therefore only covers the stable <|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|> prefix
+ // and the reasoning rule consumes the <|START_THINKING|> ... <|END_THINKING|> markers itself,
+ // regardless of whether they came from the generation prompt or the generated text.
+-common_chat_params common_chat_params_init_cohere2moe(const common_chat_template &          tmpl,
+-                                                              const autoparser::generation_params & inputs) {
++namespace {
++
++struct cohere2moe_dialect final : common_chat_dialect {
++    const char * name() const override { return "Cohere2 MoE"; }
++
++    common_chat_params init(
++            const common_chat_template & tmpl,
++            const autoparser::generation_params & inputs) const override;
++};
++
++common_chat_params cohere2moe_dialect::init(
++        const common_chat_template & tmpl,
++        const autoparser::generation_params & inputs) const {
+     common_chat_params data;
+ 
+     const std::string TURN_START    = "<|START_OF_TURN_TOKEN|>";
+@@ -137,3 +148,17 @@ common_chat_params common_chat_params_init_cohere2moe(const common_chat_template
+ 
+     return data;
+ }
++
++} // namespace
++
++std::unique_ptr<common_chat_dialect> common_chat_dialect_cohere2moe(const common_chat_template & tmpl) {
++    const auto & src = tmpl.source();
++    // Cohere2 MoE / North Code - marker-wrapped format with <|START_TEXT|> content and
++    // <|START_ACTION|> JSON tool calls. <|START_TEXT|> is unique to this template (the older
++    // Command-R templates use <|START_RESPONSE|>).
++    if (src.find("<|START_TEXT|>") != std::string::npos &&
++        src.find("<|START_ACTION|>") != std::string::npos) {
++        return std::make_unique<cohere2moe_dialect>();
++    }
++    return nullptr;
++}
+diff --git a/common/parsers/deepseek.cpp b/common/parsers/deepseek.cpp
+index e5f1034..fa21077 100644
+--- a/common/parsers/deepseek.cpp
++++ b/common/parsers/deepseek.cpp
+@@ -67,17 +67,32 @@ static json deepseek_v4_sort_tool_results(const json & messages) {
+     return adjusted;
+ }
+ 
+-common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_template &    tmpl,
+-                                                                 const autoparser::generation_params & inputs) {
+-    common_chat_params data;
++namespace {
+ 
++struct deepseek_dialect final : common_chat_dialect {
+     // V4 uses the same DSML markup as V3.2, but names the tool call block "tool_calls"
+     // instead of "function_calls", renders tool results in tool call order and its
+     // non-thinking generation prompt ends with a bare </think> instead of an empty
+     // <think></think> pair.
+-    const bool is_v4 = tmpl.source().find("function_calls") == std::string::npos;
++    bool is_v4;
+     // V4.1: DSML tag names carry a leading space, e.g. <｜DSML｜ calls>
+-    const bool is_v41 = is_v4 && tmpl.source().find("｜DSML｜ calls>") != std::string::npos;
++    bool is_v41;
++
++    explicit deepseek_dialect(const std::string & src)
++        : is_v4(src.find("function_calls") == std::string::npos)
++        , is_v41(is_v4 && src.find("｜DSML｜ calls>") != std::string::npos) {}
++
++    const char * name() const override { return "DeepSeek V3.2/V4/V4.1"; }
++
++    common_chat_params init(
++            const common_chat_template & tmpl,
++            const autoparser::generation_params & inputs) const override;
++};
++
++common_chat_params deepseek_dialect::init(
++        const common_chat_template & tmpl,
++        const autoparser::generation_params & inputs) const {
++    common_chat_params data;
+ 
+     std::optional<json> adjusted_messages;
+     if (is_v4) {
+@@ -312,3 +327,21 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
+ 
+     return data;
+ }
++
++} // namespace
++
++std::unique_ptr<common_chat_dialect> common_chat_dialect_deepseek_v3_2(const common_chat_template & tmpl) {
++    const auto & src = tmpl.source();
++    // DeepSeek V3.2/V4 format detection: template defines dsml_token and uses it for tool calls.
++    // The template source contains the token as a variable assignment, not as a literal in markup.
++    // V3.2 names the tool call block "function_calls", V4 names it "tool_calls".
++    // V4.1 tag names have a leading space and its template does not name the dsml_token variable.
++    if ((src.find("dsml_token") != std::string::npos &&
++         src.find("DSML") != std::string::npos &&
++         (src.find("function_calls") != std::string::npos ||
++          src.find("tool_calls") != std::string::npos)) ||
++        src.find("｜DSML｜ calls>") != std::string::npos) {
++        return std::make_unique<deepseek_dialect>(src);
++    }
++    return nullptr;
++}
+diff --git a/common/parsers/functionary-v3-2.cpp b/common/parsers/functionary-v3-2.cpp
+index 2d7b43b..9c2fc26 100644
+--- a/common/parsers/functionary-v3-2.cpp
++++ b/common/parsers/functionary-v3-2.cpp
+@@ -1,8 +1,19 @@
+ #include "parsers.h"
+ 
+ // Functionary v3.2 - uses recipient-based format: >>>recipient\n{content}
+-common_chat_params common_chat_params_init_functionary_v3_2(const common_chat_template &    tmpl,
+-                                                                   const autoparser::generation_params & inputs) {
++namespace {
++
++struct functionary_v3_2_dialect final : common_chat_dialect {
++    const char * name() const override { return "Functionary v3.2"; }
++
++    common_chat_params init(
++            const common_chat_template & tmpl,
++            const autoparser::generation_params & inputs) const override;
++};
++
++common_chat_params functionary_v3_2_dialect::init(
++        const common_chat_template & tmpl,
++        const autoparser::generation_params & inputs) const {
+     common_chat_params data;
+ 
+     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+@@ -92,3 +103,15 @@ common_chat_params common_chat_params_init_functionary_v3_2(const common_chat_te
+ 
+     return data;
+ }
++
++} // namespace
++
++std::unique_ptr<common_chat_dialect> common_chat_dialect_functionary_v3_2(const common_chat_template & tmpl) {
++    const auto & src = tmpl.source();
++    // Functionary v3.2 - uses recipient-based format with >>>recipient\n{content}
++    // Detection: template has ">>>all" for content and ">>>" prefix for tool calls
++    if (src.find(">>>all") != std::string::npos && src.find(">>>${recipient}") != std::string::npos) {
++        return std::make_unique<functionary_v3_2_dialect>();
++    }
++    return nullptr;
++}
+diff --git a/common/parsers/gemma4.cpp b/common/parsers/gemma4.cpp
+index ff4dfad..77a6b41 100644
+--- a/common/parsers/gemma4.cpp
++++ b/common/parsers/gemma4.cpp
+@@ -280,10 +280,17 @@ class gemma4_schema_parser {
+     }
+ };
+ 
+-}  // namespace
++struct gemma4_dialect final : common_chat_dialect {
++    const char * name() const override { return "Gemma4"; }
+ 
+-common_chat_params common_chat_params_init_gemma4(const common_chat_template &    tmpl,
+-                                                         const autoparser::generation_params & inputs) {
++    common_chat_params init(
++            const common_chat_template & tmpl,
++            const autoparser::generation_params & inputs) const override;
++};
++
++common_chat_params gemma4_dialect::init(
++        const common_chat_template & tmpl,
++        const autoparser::generation_params & inputs) const {
+     common_chat_params data;
+ 
+     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+@@ -418,3 +425,12 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &
+ 
+     return data;
+ }
++
++} // namespace
++
++std::unique_ptr<common_chat_dialect> common_chat_dialect_gemma4(const common_chat_template & tmpl) {
++    if (tmpl.source().find("'<|tool_call>call:'") != std::string::npos) {
++        return std::make_unique<gemma4_dialect>();
++    }
++    return nullptr;
++}
+diff --git a/common/parsers/gigachat-v3.cpp b/common/parsers/gigachat-v3.cpp
+index b4ead1d..82c5e44 100644
+--- a/common/parsers/gigachat-v3.cpp
++++ b/common/parsers/gigachat-v3.cpp
+@@ -1,8 +1,18 @@
+ #include "parsers.h"
+ 
+-common_chat_params common_chat_params_init_gigachat_v3(
++namespace {
++
++struct gigachat_v3_dialect final : common_chat_dialect {
++    const char * name() const override { return "GigaChatV3"; }
++
++    common_chat_params init(
++            const common_chat_template & tmpl,
++            const autoparser::generation_params & inputs) const override;
++};
++
++common_chat_params gigachat_v3_dialect::init(
+         const common_chat_template & tmpl,
+-        const autoparser::generation_params & inputs) {
++        const autoparser::generation_params & inputs) const {
+ 
+     common_chat_params data;
+ 
+@@ -73,3 +83,15 @@ common_chat_params common_chat_params_init_gigachat_v3(
+     }
+     return data;
+ }
++
++} // namespace
++
++std::unique_ptr<common_chat_dialect> common_chat_dialect_gigachat_v3(const common_chat_template & tmpl) {
++    const auto & src = tmpl.source();
++    if (src.find("<|role_sep|>") != std::string::npos &&
++        src.find("<|message_sep|>") != std::string::npos &&
++        src.find("<|function_call|>") == std::string::npos) {
++        return std::make_unique<gigachat_v3_dialect>();
++    }
++    return nullptr;
++}
+diff --git a/common/parsers/gpt-oss.cpp b/common/parsers/gpt-oss.cpp
+index fbc388c..40ab3b7 100644
+--- a/common/parsers/gpt-oss.cpp
++++ b/common/parsers/gpt-oss.cpp
+@@ -1,7 +1,22 @@
+ #include "parsers.h"
+ 
+-common_chat_params common_chat_params_init_gpt_oss(const common_chat_template &    tmpl,
+-                                                          const autoparser::generation_params & inputs) {
++namespace {
++
++struct gpt_oss_dialect final : common_chat_dialect {
++    const char * name() const override { return "GPT-OSS"; }
++
++    void adjust_caps(chat_template_caps & caps) const override {
++        jinja::caps_set_reasoning_effort_levels(caps, { "low", "medium", "high" });
++    }
++
++    common_chat_params init(
++            const common_chat_template & tmpl,
++            const autoparser::generation_params & inputs) const override;
++};
++
++common_chat_params gpt_oss_dialect::init(
++        const common_chat_template & tmpl,
++        const autoparser::generation_params & inputs) const {
+     common_chat_params data;
+ 
+     // Copy reasoning to the "thinking" field as expected by the gpt-oss template
+@@ -151,3 +166,13 @@ common_chat_params common_chat_params_init_gpt_oss(const common_chat_template &
+ 
+     return data;
+ }
++
++} // namespace
++
++std::unique_ptr<common_chat_dialect> common_chat_dialect_gpt_oss(const common_chat_template & tmpl) {
++    // GPT-OSS - has unique channel-based structure that needs dedicated handler
++    if (tmpl.source().find("<|channel|>") != std::string::npos) {
++        return std::make_unique<gpt_oss_dialect>();
++    }
++    return nullptr;
++}
+diff --git a/common/parsers/harmony-xml.cpp b/common/parsers/harmony-xml.cpp
+index 1a7e3cb..f226575 100644
+--- a/common/parsers/harmony-xml.cpp
++++ b/common/parsers/harmony-xml.cpp
+@@ -1,8 +1,19 @@
+ #include "parsers.h"
+ 
+ // Harmony with XML tool calls: <|start|>assistant to=NAME<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name="KEY">\nVALUE\n</rfl:parameter>
+-common_chat_params common_chat_params_init_harmony_xml(const common_chat_template &          tmpl,
+-                                                       const autoparser::generation_params & inputs) {
++namespace {
++
++struct harmony_xml_dialect final : common_chat_dialect {
++    const char * name() const override { return "Harmony XML"; }
++
++    common_chat_params init(
++            const common_chat_template & tmpl,
++            const autoparser::generation_params & inputs) const override;
++};
++
++common_chat_params harmony_xml_dialect::init(
++        const common_chat_template & tmpl,
++        const autoparser::generation_params & inputs) const {
+     common_chat_params data;
+ 
+     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+@@ -208,3 +219,15 @@ common_chat_params common_chat_params_init_harmony_xml(const common_chat_templat
+ 
+     return data;
+ }
++
++} // namespace
++
++std::unique_ptr<common_chat_dialect> common_chat_dialect_harmony_xml(const common_chat_template & tmpl) {
++    const auto & src = tmpl.source();
++    // Harmony XML tool calls, checked before the GPT-OSS JSON calls
++    if (src.find("<|channel|>") != std::string::npos && src.find("<|constrain|>xml") != std::string::npos &&
++        src.find("rfl:parameter") != std::string::npos) {
++        return std::make_unique<harmony_xml_dialect>();
++    }
++    return nullptr;
++}
+diff --git a/common/parsers/inkling.cpp b/common/parsers/inkling.cpp
+index 2bf3f27..6c09510 100644
+--- a/common/parsers/inkling.cpp
++++ b/common/parsers/inkling.cpp
+@@ -1,10 +1,5 @@
+ #include "parsers.h"
+ 
+-bool is_inkling_template(const std::string & src) {
+-    return src.find("<|message_user|>") != std::string::npos &&
+-           src.find("<|content_image|>") != std::string::npos;
+-}
+-
+ // the template makes one message block per content part, but a media marker comes inside the text of a message
+ // <header><|content_text|>{media}text<|end_message|> --> <header>{media}<|end_message|><header><|content_text|>text<|end_message|>
+ static void inkling_split_media(common_chat_prompt & prompt) {
+@@ -72,8 +67,19 @@ static void inkling_split_media(common_chat_prompt & prompt) {
+ //   <|message_model|><|content_thinking|>...<|end_message|>
+ //   <|message_model|><|content_text|>...<|end_message|>
+ //   <|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>
+-common_chat_params common_chat_params_init_inkling(const common_chat_template &          tmpl,
+-                                                   const autoparser::generation_params & inputs) {
++namespace {
++
++struct inkling_dialect final : common_chat_dialect {
++    const char * name() const override { return "Inkling"; }
++
++    common_chat_params init(
++            const common_chat_template & tmpl,
++            const autoparser::generation_params & inputs) const override;
++};
++
++common_chat_params inkling_dialect::init(
++        const common_chat_template & tmpl,
++        const autoparser::generation_params & inputs) const {
+     common_chat_params data;
+ 
+     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+@@ -184,3 +190,15 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template &
+ 
+     return data;
+ }
++
++} // namespace
++
++std::unique_ptr<common_chat_dialect> common_chat_dialect_inkling(const common_chat_template & tmpl) {
++    // Inkling 1 and 2
++    const auto & src = tmpl.source();
++    if (src.find("<|message_user|>") != std::string::npos &&
++        src.find("<|content_image|>") != std::string::npos) {
++        return std::make_unique<inkling_dialect>();
++    }
++    return nullptr;
++}
+diff --git a/common/parsers/k2-horizon.cpp b/common/parsers/k2-horizon.cpp
+index 164fee7..1c6cc4c 100644
+--- a/common/parsers/k2-horizon.cpp
++++ b/common/parsers/k2-horizon.cpp
+@@ -5,8 +5,19 @@
+ // - Tool calls: <ifm|tool_calls><ifm|tool_call>...</ifm|tool_call>...</ifm|tool_calls>, one call per <ifm|tool_call>:
+ //   xml (default): name <ifm|arg_key>k</ifm|arg_key> [<ifm|arg_type>t</ifm|arg_type>] <ifm|arg_value>v</ifm|arg_value> ...
+ //   json:          {"name": "...", "arguments": {...}}
+-common_chat_params common_chat_params_init_k2_horizon(const common_chat_template &          tmpl,
+-                                                      const autoparser::generation_params & inputs) {
++namespace {
++
++struct k2_horizon_dialect final : common_chat_dialect {
++    const char * name() const override { return "K2 Horizon"; }
++
++    common_chat_params init(
++            const common_chat_template & tmpl,
++            const autoparser::generation_params & inputs) const override;
++};
++
++common_chat_params k2_horizon_dialect::init(
++        const common_chat_template & tmpl,
++        const autoparser::generation_params & inputs) const {
+     common_chat_params data;
+ 
+     // The template requires a thinking field on every assistant message
+@@ -199,3 +210,16 @@ common_chat_params common_chat_params_init_k2_horizon(const common_chat_template
+ 
+     return data;
+ }
++
++} // namespace
++
++std::unique_ptr<common_chat_dialect> common_chat_dialect_k2_horizon(const common_chat_template & tmpl) {
++    const auto & src = tmpl.source();
++    // K2 Horizon - <|ifm|im_start|> turns, <ifm|think*> reasoning picked by reasoning_effort and
++    // <ifm|tool_calls> sections; the three think tag pairs defeat the autoparser's reasoning detection
++    if (src.find("<|ifm|im_start|>") != std::string::npos &&
++        src.find("<ifm|tool_calls>") != std::string::npos) {
++        return std::make_unique<k2_horizon_dialect>();
++    }
++    return nullptr;
++}
+diff --git a/common/parsers/kimi-k2.cpp b/common/parsers/kimi-k2.cpp
+index aa69051..26095cb 100644
+--- a/common/parsers/kimi-k2.cpp
++++ b/common/parsers/kimi-k2.cpp
+@@ -2,8 +2,19 @@
+ 
+ // Kimi K2 Thinking - uses unique tool call ID format: functions.<name>:<index>
+ // The ID contains both the function name and an incrementing counter
+-common_chat_params common_chat_params_init_kimi_k2(const common_chat_template &    tmpl,
+-                                                          const autoparser::generation_params & inputs) {
++namespace {
++
++struct kimi_k2_dialect final : common_chat_dialect {
++    const char * name() const override { return "Kimi K2 Thinking"; }
++
++    common_chat_params init(
++            const common_chat_template & tmpl,
++            const autoparser::generation_params & inputs) const override;
++};
++
++common_chat_params kimi_k2_dialect::init(
++        const common_chat_template & tmpl,
++        const autoparser::generation_params & inputs) const {
+     common_chat_params data;
+ 
+     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+@@ -124,3 +135,16 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template &
+ 
+     return data;
+ }
++
++} // namespace
++
++std::unique_ptr<common_chat_dialect> common_chat_dialect_kimi_k2(const common_chat_template & tmpl) {
++    const auto & src = tmpl.source();
++    // Kimi K2 Thinking - uses unique tool call ID format: functions.<name>:<index>
++    // Detection: template has "<|tool_calls_section_begin|>" and "functions." prefix in tool call IDs
++    if (src.find("<|tool_calls_section_begin|>") != std::string::npos &&
++        src.find("<|tool_call_begin|>") != std::string::npos) {
++        return std::make_unique<kimi_k2_dialect>();
++    }
++    return nullptr;
++}
+diff --git a/common/parsers/kimi-k3.cpp b/common/parsers/kimi-k3.cpp
+index d2d1f3b..1977f90 100644
+--- a/common/parsers/kimi-k3.cpp
++++ b/common/parsers/kimi-k3.cpp
+@@ -5,8 +5,19 @@
+ //   assistant := [think] [response] [tools] close_tag(message) <|end_of_msg|>
+ // the generation prompt already opens the think (or response) section, so the
+ // section opener is optional here - same as Kimi K2 Thinking
+-common_chat_params common_chat_params_init_kimi_k3(const common_chat_template &          tmpl,
+-                                                          const autoparser::generation_params & inputs) {
++namespace {
++
++struct kimi_k3_dialect final : common_chat_dialect {
++    const char * name() const override { return "Kimi K3"; }
++
++    common_chat_params init(
++            const common_chat_template & tmpl,
++            const autoparser::generation_params & inputs) const override;
++};
++
++common_chat_params kimi_k3_dialect::init(
++        const common_chat_template & tmpl,
++        const autoparser::generation_params & inputs) const {
+     common_chat_params data;
+ 
+     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+@@ -164,3 +175,15 @@ common_chat_params common_chat_params_init_kimi_k3(const common_chat_template &
+ 
+     return data;
+ }
++
++} // namespace
++
++std::unique_ptr<common_chat_dialect> common_chat_dialect_kimi_k3(const common_chat_template & tmpl) {
++    const auto & src = tmpl.source();
++    // Kimi K3 - the <|open|>/<|close|>/<|end_of_msg|> markers are unique to it
++    if (src.find("<|open|>") != std::string::npos && src.find("<|close|>") != std::string::npos &&
++        src.find("<|end_of_msg|>") != std::string::npos) {
++        return std::make_unique<kimi_k3_dialect>();
++    }
++    return nullptr;
++}
+diff --git a/common/parsers/lfm2.cpp b/common/parsers/lfm2.cpp
+index 3ecd957..c215767 100644
+--- a/common/parsers/lfm2.cpp
++++ b/common/parsers/lfm2.cpp
+@@ -7,13 +7,27 @@ bool is_lfm2_template(const std::string & src) {
+            src.find("<|tool_list_end|>")   != std::string::npos;
+ }
+ 
++namespace {
++
++struct lfm2_dialect final : common_chat_dialect {
++    bool tool_list_tokens;
++
++    explicit lfm2_dialect(bool tool_list_tokens) : tool_list_tokens(tool_list_tokens) {}
++
++    const char * name() const override { return tool_list_tokens ? "LFM2" : "LFM2.5"; }
++
++    common_chat_params init(
++            const common_chat_template & tmpl,
++            const autoparser::generation_params & inputs) const override;
++};
++
+ // LFM2/LFM2.5 parser. Tool calls are almost Python-style and parallel-capable
+ // (except dotted names and JSON literals true/false/null).
+ // Always wrapped in <|tool_call_start|>[name(args)]<|tool_call_end|> with optional <think> reasoning.
+ // tool_list_tokens preserves LFM2 system tool-list markers.
+-common_chat_params common_chat_params_init_lfm2(const common_chat_template &          tmpl,
+-                                                       const autoparser::generation_params & inputs,
+-                                                       bool tool_list_tokens) {
++common_chat_params lfm2_dialect::init(
++        const common_chat_template & tmpl,
++        const autoparser::generation_params & inputs) const {
+     common_chat_params data;
+ 
+     const std::string TOOL_CALL_START = "<|tool_call_start|>";
+@@ -107,3 +121,18 @@ common_chat_params common_chat_params_init_lfm2(const common_chat_template &
+ 
+     return data;
+ }
++
++} // namespace
++
++std::unique_ptr<common_chat_dialect> common_chat_dialect_lfm2(const common_chat_template & tmpl) {
++    const auto & src = tmpl.source();
++    if (is_lfm2_template(src)) {
++        return std::make_unique<lfm2_dialect>(/* tool_list_tokens = */ true);
++    }
++    // LFM2.5 format detection: template uses plain "List of tools: [...]" with no special tokens
++    if (src.find("List of tools: ") != std::string::npos &&
++        src.find("<|tool_list_start|>") == std::string::npos) {
++        return std::make_unique<lfm2_dialect>(/* tool_list_tokens = */ false);
++    }
++    return nullptr;
++}
+diff --git a/common/parsers/ling3.cpp b/common/parsers/ling3.cpp
+index a6c7240..3d5c9ba 100644
+--- a/common/parsers/ling3.cpp
++++ b/common/parsers/ling3.cpp
+@@ -8,8 +8,19 @@
+ // </think>. Reasoning therefore terminates at the think close tag or at a tool
+ // call start, like the Qwen3-Coder and Kimi K3 parsers. With thinking off the
+ // template pre-closes the think block instead, and the model emits bare content.
+-common_chat_params common_chat_params_init_ling3(const common_chat_template &          tmpl,
+-                                                        const autoparser::generation_params & inputs) {
++namespace {
++
++struct ling3_dialect final : common_chat_dialect {
++    const char * name() const override { return "Ling 3.0 (Bailing V3)"; }
++
++    common_chat_params init(
++            const common_chat_template & tmpl,
++            const autoparser::generation_params & inputs) const override;
++};
++
++common_chat_params ling3_dialect::init(
++        const common_chat_template & tmpl,
++        const autoparser::generation_params & inputs) const {
+     common_chat_params data;
+ 
+     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+@@ -198,3 +209,16 @@ common_chat_params common_chat_params_init_ling3(const common_chat_template &
+ 
+     return data;
+ }
++
++} // namespace
++
++std::unique_ptr<common_chat_dialect> common_chat_dialect_ling3(const common_chat_template & tmpl) {
++    const auto & src = tmpl.source();
++    // Ling 3.0 / Bailing V3 - <role>X</role> sections with <arg_key>/<arg_value> tagged
++    // tool calls. <role> sections are unique to this family among the tagged-arg templates.
++    if (src.find("<role>ASSISTANT</role>") != std::string::npos &&
++        src.find("<arg_key>") != std::string::npos) {
++        return std::make_unique<ling3_dialect>();
++    }
++    return nullptr;
++}
+diff --git a/common/parsers/llm-jp-harmony.cpp b/common/parsers/llm-jp-harmony.cpp
+index 93154a8..a0ae91f 100644
+--- a/common/parsers/llm-jp-harmony.cpp
++++ b/common/parsers/llm-jp-harmony.cpp
+@@ -3,8 +3,23 @@
+ // LLM-jp-4.1: the GPT-OSS (Harmony) format with two differences
+ //  - the tokenizer emits a space after every special token: "<|channel|> analysis<|message|> ..."
+ //  - parallel tool calls are consecutive assistant messages, all but the last closed by <|end|>
+-common_chat_params common_chat_params_init_llm_jp_harmony(const common_chat_template &          tmpl,
+-                                                          const autoparser::generation_params & inputs) {
++namespace {
++
++struct llm_jp_harmony_dialect final : common_chat_dialect {
++    const char * name() const override { return "LLM-jp Harmony v1"; }
++
++    void adjust_caps(chat_template_caps & caps) const override {
++        jinja::caps_set_reasoning_effort_levels(caps, { "low", "medium", "high" });
++    }
++
++    common_chat_params init(
++            const common_chat_template & tmpl,
++            const autoparser::generation_params & inputs) const override;
++};
++
++common_chat_params llm_jp_harmony_dialect::init(
++        const common_chat_template & tmpl,
++        const autoparser::generation_params & inputs) const {
+     common_chat_params data;
+ 
+     // Copy reasoning to the "thinking" field as expected by the template
+@@ -157,3 +172,13 @@ common_chat_params common_chat_params_init_llm_jp_harmony(const common_chat_temp
+ 
+     return data;
+ }
++
++} // namespace
++
++std::unique_ptr<common_chat_dialect> common_chat_dialect_llm_jp_harmony(const common_chat_template & tmpl) {
++    // LLM-jp-4.1 - GPT-OSS dialect (spaces after special tokens, <|end|>-separated parallel calls)
++    if (tmpl.source().find("chat_format=llm-jp-harmony-v1") != std::string::npos) {
++        return std::make_unique<llm_jp_harmony_dialect>();
++    }
++    return nullptr;
++}
+diff --git a/common/parsers/minicpm5.cpp b/common/parsers/minicpm5.cpp
+index ef0fed7..19336f7 100644
+--- a/common/parsers/minicpm5.cpp
++++ b/common/parsers/minicpm5.cpp
+@@ -3,8 +3,19 @@
+ // MiniCPM5 format:
+ // - Reasoning: <think>{reasoning}</think> (optional)
+ // - Tool calls: <function name="foo"><param name="bar">value</param></function>
+-common_chat_params common_chat_params_init_minicpm5(const common_chat_template &          tmpl,
+-                                                           const autoparser::generation_params & inputs) {
++namespace {
++
++struct minicpm5_dialect final : common_chat_dialect {
++    const char * name() const override { return "MiniCPM5"; }
++
++    common_chat_params init(
++            const common_chat_template & tmpl,
++            const autoparser::generation_params & inputs) const override;
++};
++
++common_chat_params minicpm5_dialect::init(
++        const common_chat_template & tmpl,
++        const autoparser::generation_params & inputs) const {
+     common_chat_params data;
+ 
+     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+@@ -126,3 +137,16 @@ common_chat_params common_chat_params_init_minicpm5(const common_chat_template &
+ 
+     return data;
+ }
++
++} // namespace
++
++std::unique_ptr<common_chat_dialect> common_chat_dialect_minicpm5(const common_chat_template & tmpl) {
++    const auto & src = tmpl.source();
++    // MiniCPM5 - XML tool calls with <function name="..."><param name="...">...</param></function>
++    if (src.find("Tool usage guidelines:") != std::string::npos &&
++        src.find("<function name=\"") != std::string::npos &&
++        src.find("<param name=\"") != std::string::npos) {
++        return std::make_unique<minicpm5_dialect>();
++    }
++    return nullptr;
++}
+diff --git a/common/parsers/minimax-m3.cpp b/common/parsers/minimax-m3.cpp
+index dba02b2..3297766 100644
+--- a/common/parsers/minimax-m3.cpp
++++ b/common/parsers/minimax-m3.cpp
+@@ -1,7 +1,18 @@
+ #include "parsers.h"
+ 
+-common_chat_params common_chat_params_init_minimax_m3(const common_chat_template &          tmpl,
+-                                                             const autoparser::generation_params & inputs) {
++namespace {
++
++struct minimax_m3_dialect final : common_chat_dialect {
++    const char * name() const override { return "MiniMax-M3"; }
++
++    common_chat_params init(
++            const common_chat_template & tmpl,
++            const autoparser::generation_params & inputs) const override;
++};
++
++common_chat_params minimax_m3_dialect::init(
++        const common_chat_template & tmpl,
++        const autoparser::generation_params & inputs) const {
+     common_chat_params data;
+ 
+     data.prompt             = common_chat_template_direct_apply_impl(tmpl, inputs);
+@@ -226,3 +237,17 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
+ 
+     return data;
+ }
++
++} // namespace
++
++std::unique_ptr<common_chat_dialect> common_chat_dialect_minimax_m3(const common_chat_template & tmpl) {
++    const auto & src = tmpl.source();
++    // MiniMax-M3: the namespace token "]<]minimax[>[" collides with the autoparser's
++    // markup delimiters, so detect the template and use a dedicated parser.
++    if (src.find("]<]minimax[>[") != std::string::npos &&
++        src.find("<tool_call>") != std::string::npos &&
++        src.find("<invoke name=") != std::string::npos) {
++        return std::make_unique<minimax_m3_dialect>();
++    }
++    return nullptr;
++}
+diff --git a/common/parsers/ministral3.cpp b/common/parsers/ministral3.cpp
+index 9a37d02..a14c035 100644
+--- a/common/parsers/ministral3.cpp
++++ b/common/parsers/ministral3.cpp
+@@ -1,7 +1,18 @@
+ #include "parsers.h"
+ 
+-common_chat_params common_chat_params_init_ministral_3(const common_chat_template &    tmpl,
+-                                                              const autoparser::generation_params & inputs) {
++namespace {
++
++struct ministral_3_dialect final : common_chat_dialect {
++    const char * name() const override { return "Ministral/Magistral Large 3"; }
++
++    common_chat_params init(
++            const common_chat_template & tmpl,
++            const autoparser::generation_params & inputs) const override;
++};
++
++common_chat_params ministral_3_dialect::init(
++        const common_chat_template & tmpl,
++        const autoparser::generation_params & inputs) const {
+     common_chat_params data;
+ 
+     // Build up messages to follow the format: https://huggingface.co/mistralai/Ministral-3-14B-Reasoning-2512/blob/main/chat_template.jinja
+@@ -122,3 +133,16 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
+ 
+     return data;
+ }
++
++} // namespace
++
++std::unique_ptr<common_chat_dialect> common_chat_dialect_ministral_3(const common_chat_template & tmpl) {
++    const auto & src = tmpl.source();
++    // Ministral/Mistral Large 3 - uses special reasoning structure fixes, can't use autoparser
++    // Note: Mistral Small 3.2 uses [CALL_ID] which Ministral doesn't have, so we can distinguish them
++    if (src.find("[SYSTEM_PROMPT]") != std::string::npos && src.find("[TOOL_CALLS]") != std::string::npos &&
++        src.find("[ARGS]") != std::string::npos && src.find("[CALL_ID]") == std::string::npos) {
++        return std::make_unique<ministral_3_dialect>();
++    }
++    return nullptr;
++}
+diff --git a/common/parsers/muse-glimmer.cpp b/common/parsers/muse-glimmer.cpp
+deleted file mode 100644
+index a1ee40f..0000000
+--- a/common/parsers/muse-glimmer.cpp
++++ /dev/null
+@@ -1,142 +0,0 @@
+-#include "parsers.h"
+-
+-// An assistant turn is rendered as one or more messages, each
+-// "<|start|>assistant to=<recipient><|message|>{content}{END}" where END is
+-// <|eom|> (more messages follow) or <|eot|> (end of turn):
+-//   - chain-of-thought: to=self, terminated by <|eom|>
+-//   - final answer:     to=user, terminated by <|eot|>
+-// The generation prompt is just "<|start|>assistant"; the model emits its own
+-// " to=...<|message|>".
+-common_chat_params common_chat_params_init_muse_glimmer(const common_chat_template &          tmpl,
+-                                                               const autoparser::generation_params & inputs) {
+-    common_chat_params data;
+-
+-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+-    data.generation_prompt = "<|start|>assistant";
+-    data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
+-    data.supports_thinking = true;
+-
+-    data.preserved_tokens = {
+-        "<|start|>", "<|message|>", "<|eom|>",
+-        // ATEM tool-call markup emitted on " to=<tool>" turns.
+-        "<atem:function_calls>", "<atem:invoke", "<atem:parameter", "</atem:parameter>",
+-        "</atem:invoke>", "</atem:function_calls>",
+-    };
+-
+-    data.message_delimiters = {
+-        { COMMON_CHAT_ROLE_ASSISTANT, "<|start|>assistant" },
+-        { COMMON_CHAT_ROLE_USER,      "<|start|>user"      },
+-        { COMMON_CHAT_ROLE_SYSTEM,    "<|start|>system"    },
+-        { COMMON_CHAT_ROLE_TOOL,      "<|start|>tool"      },
+-    };
+-
+-    if (inputs.has_continuation()) {
+-        const auto & msg = inputs.continue_msg;
+-
+-        data.generation_prompt = "<|start|>assistant to=self<|message|>" + msg.reasoning_content;
+-        if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+-            data.generation_prompt += "<|eom|><|start|>assistant to=user<|message|>" + msg.render_content();
+-        }
+-
+-        data.prompt.append(data.generation_prompt);
+-    }
+-
+-    auto extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+-
+-    auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+-    auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+-    // Constrained grammar whenever tools are offered or a response format is requested.
+-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+-
+-    data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
+-        auto start_token = p.token("<|start|>");
+-        auto message     = p.token("<|message|>");
+-        auto eom         = p.token("<|eom|>");
+-        auto start       = p.rule("start", start_token + p.literal("assistant"));
+-
+-        if (!extract_reasoning && !include_grammar) {
+-            return start + p.content(p.rest());
+-        }
+-
+-        if (extract_reasoning) {
+-            p.rule("analysis", p.literal(" to=self") + message + p.reasoning(p.until(eom)) + eom);
+-        } else {
+-            p.rule("analysis", p.literal(" to=self") + message + p.content(p.until(eom)) + eom);
+-        }
+-        auto analysis = p.ref("analysis");
+-
+-        auto recipient  = p.optional(p.literal(" to=user"));
+-        auto final_msg  = p.rule("final", recipient + message + p.content(p.until(eom)));
+-
+-        if (has_response_format) {
+-            auto response_json   = p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema));
+-            auto response_format = p.rule("response-format",
+-                recipient + message +
+-                ((p.literal("```json") + p.space() + response_json + p.space() + p.literal("```")) | response_json));
+-
+-            return p.zero_or_more(start + analysis) + start + response_format;
+-        }
+-
+-        if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
+-            auto string_value = p.through(p.tool_arg_string_value(p.until("</atem:parameter>")),
+-                                        p.tool_arg_close(p.literal("</atem:parameter>")));
+-
+-            auto tool_choice = p.choice();
+-            foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
+-                const auto &      function = tool.at("function");
+-                const std::string name     = function.at("name");
+-
+-                std::vector<common_peg_parser> arg_rules;
+-                foreach_parameter(function, [&](size_t param_index, const common_chat_schema_property & prop, const common_chat_schema_document_ptr & doc) {
+-                    auto value_parser = p.eps();
+-                    if (prop.schema->may_be_string()) {
+-                        value_parser = string_value;
+-                    } else {
+-                        value_parser = p.tool_arg_json_value(
+-                                p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index) + "-schema", doc, *prop.schema))
+-                            + p.tool_arg_close(p.literal("</atem:parameter>"));
+-                    }
+-
+-                    arg_rules.push_back(p.tool_arg(
+-                        p.tool_arg_open(p.literal("<atem:parameter name=\"") + p.tool_arg_name(p.literal(prop.name)) + p.literal("\">")) +
+-                        value_parser));
+-                });
+-
+-                auto args = p.eps();
+-                if (!arg_rules.empty()) {
+-                    args = p.zero_or_more(p.choice(arg_rules) + p.space());
+-                }
+-
+-                auto open = p.tool_open(start_token + p.literal("assistant to=") + p.tool_name(p.literal(name)) + message);
+-                auto body = p.rule("tool-" + std::to_string(tool_index),
+-                    p.literal("<atem:function_calls>") + p.space() + p.literal("<atem:invoke name=\"" + name + "\">") + p.space()
+-                    << p.tool_args(args)
+-                    << p.tool_close(p.literal("</atem:invoke>") + p.space() + p.literal("</atem:function_calls>")));
+-
+-                tool_choice |= open + body;
+-            });
+-
+-            auto more       = inputs.parallel_tool_calls ? p.zero_or_more(eom + tool_choice) : p.eps();
+-            auto tool_calls = p.rule("tool-calls", tool_choice + more);
+-
+-            if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+-                return p.zero_or_more(start + analysis) + tool_calls;
+-            }
+-            auto trailing_calls = p.optional(eom + tool_calls);
+-            return p.zero_or_more(start + analysis) + (tool_calls | (start + final_msg + trailing_calls));
+-        }
+-
+-        return p.zero_or_more(start + analysis) + start + final_msg;
+-    });
+-
+-    if (include_grammar) {
+-        // Every message starts with a recipient header, so the grammar is not lazy.
+-        // The model cannot generate a recipient that is not self, user, or a tool.
+-        data.grammar_lazy = false;
+-        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
+-            data.parser.build_grammar(builder);
+-        });
+-    }
+-
+-    return data;
+-}
+diff --git a/common/parsers/muse-spark.cpp b/common/parsers/muse-spark.cpp
+deleted file mode 100644
+index 74a393f..0000000
+--- a/common/parsers/muse-spark.cpp
++++ /dev/null
+@@ -1,155 +0,0 @@
+-#include "parsers.h"
+-
+-// An assistant turn is rendered as one or more messages, each
+-// "<|start|>assistant to=<recipient><|message|>{content}{END}" where END is
+-// <|eom|> (more messages follow) or <|eot|> (end of turn):
+-//   - chain-of-thought:  to=self, terminated by <|eom|>
+-//   - user facing aside: to=commentary, terminated by <|eom|>
+-//   - final answer:      to=user, terminated by <|eot|>
+-// A commentary message carries content the user sees while the assistant keeps
+-// working, typically before or between tool calls.
+-// The generation prompt is just "<|start|>assistant"; the model emits its own
+-// " to=...<|message|>".
+-common_chat_params common_chat_params_init_muse_spark(const common_chat_template &          tmpl,
+-                                                               const autoparser::generation_params & inputs) {
+-    common_chat_params data;
+-
+-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+-    data.generation_prompt = "<|start|>assistant";
+-    data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
+-    data.supports_thinking = true;
+-
+-    data.preserved_tokens = {
+-        "<|start|>", "<|message|>", "<|eom|>", "<|eot|>",
+-        // ATEM tool-call markup emitted on " to=<tool>" turns.
+-        "<atem:function_calls>", "<atem:invoke", "<atem:parameter", "</atem:parameter>",
+-        "</atem:invoke>", "</atem:function_calls>",
+-    };
+-
+-    data.message_delimiters = {
+-        { COMMON_CHAT_ROLE_ASSISTANT, "<|start|>assistant" },
+-        { COMMON_CHAT_ROLE_USER,      "<|start|>user"      },
+-        { COMMON_CHAT_ROLE_SYSTEM,    "<|start|>system"    },
+-        { COMMON_CHAT_ROLE_TOOL,      "<|start|>tool"      },
+-    };
+-
+-    if (inputs.has_continuation()) {
+-        const auto & msg = inputs.continue_msg;
+-
+-        data.generation_prompt = "<|start|>assistant to=self<|message|>" + msg.reasoning_content;
+-        if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+-            data.generation_prompt += "<|eom|><|start|>assistant to=user<|message|>" + msg.render_content();
+-        }
+-
+-        data.prompt.append(data.generation_prompt);
+-    }
+-
+-    auto extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+-
+-    auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+-    auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+-    // Constrained grammar whenever tools are offered or a response format is requested.
+-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+-
+-    data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+-        auto start = p.rule("start", p.literal("<|start|>assistant"));
+-
+-        if (!extract_reasoning && !include_grammar) {
+-            return start + p.content(p.rest());
+-        }
+-
+-        if (extract_reasoning) {
+-            p.rule("analysis", p.literal(" to=self<|message|>") + p.reasoning(p.until("<|eom|>")) + p.literal("<|eom|>"));
+-        } else {
+-            p.rule("analysis", p.literal(" to=self<|message|>") + p.content(p.until("<|eom|>")) + p.literal("<|eom|>"));
+-        }
+-        auto analysis = p.ref("analysis");
+-
+-        // Commentary is user facing content emitted mid turn, so it reads as
+-        // content and always ends on <|eom|>.
+-        auto preamble = p.rule("preamble", p.literal(" to=commentary<|message|>") +
+-                                               p.content(p.until("<|eom|>")) + p.literal("<|eom|>"));
+-
+-        auto aside = p.rule("aside", analysis | preamble);
+-
+-        auto recipient  = p.optional(p.literal(" to=user"));
+-        auto final_msg  = p.rule("final", recipient + p.literal("<|message|>") +
+-                                              p.content(p.until_one_of({ "<|eot|>", "<|eom|>" })));
+-
+-        if (has_response_format) {
+-            auto response_json   = p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema));
+-            auto response_format = p.rule("response-format",
+-                recipient + p.literal("<|message|>") +
+-                ((p.literal("```json") + p.space() + response_json + p.space() + p.literal("```")) | response_json));
+-
+-            return p.zero_or_more(start + analysis) + start + response_format;
+-        }
+-
+-        if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
+-            auto string_value = p.through(p.tool_arg_string_value(p.until("</atem:parameter>")),
+-                                          p.tool_arg_close(p.literal("</atem:parameter>")));
+-
+-            auto tool_choice = p.choice();
+-            foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
+-                const auto &      function = tool.at("function");
+-                const std::string name     = function.at("name");
+-
+-                std::vector<common_peg_parser> arg_rules;
+-                foreach_parameter(function, [&](size_t param_index, const common_chat_schema_property & prop, const common_chat_schema_document_ptr & doc) {
+-                    auto value_parser = p.eps();
+-                    if (prop.schema->may_be_string()) {
+-                        value_parser = string_value;
+-                    } else {
+-                        value_parser = p.tool_arg_json_value(
+-                                p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index) + "-schema", doc, *prop.schema))
+-                            + p.tool_arg_close(p.literal("</atem:parameter>"));
+-                    }
+-
+-                    arg_rules.push_back(p.tool_arg(
+-                        p.tool_arg_open(p.literal("<atem:parameter name=\"") + p.tool_arg_name(p.literal(prop.name)) + p.literal("\">")) +
+-                        value_parser));
+-                });
+-
+-                auto args = p.eps();
+-                if (!arg_rules.empty()) {
+-                    args = p.zero_or_more(p.choice(arg_rules) + p.space());
+-                }
+-
+-                auto tool_parser = p.tool(
+-                    p.tool_open(p.literal(" to=") + p.until("<|message|>") +
+-                                p.literal("<|message|><atem:function_calls>") + p.space() +
+-                                p.literal("<atem:invoke name=\"") + p.tool_name(p.literal(name)) + p.literal("\">") + p.space())
+-                    << p.tool_args(args)
+-                    << p.tool_close(p.literal("</atem:invoke>") + p.space() + p.literal("</atem:function_calls>")));
+-
+-                tool_choice |= p.rule("tool-" + std::to_string(tool_index), tool_parser);
+-            });
+-
+-            auto tool_calls = inputs.parallel_tool_calls
+-                ? p.trigger_rule("tool-call", tool_choice + p.zero_or_more(p.literal("<|eom|>") + start + tool_choice))
+-                : p.trigger_rule("tool-call", tool_choice);
+-
+-
+-            if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+-                return p.zero_or_more(start + aside) + start + tool_calls;
+-            }
+-            auto trailing_calls = p.optional(p.literal("<|eom|>") + start + tool_calls);
+-            return p.zero_or_more(start + aside) + start + (tool_calls | (final_msg + trailing_calls));
+-        }
+-
+-        return p.zero_or_more(start + aside) + start + final_msg;
+-    });
+-
+-    if (include_grammar) {
+-        data.grammar_lazy = !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
+-        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
+-            data.parser.build_grammar(builder, data.grammar_lazy);
+-        });
+-        data.grammar_triggers = {
+-            { COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN,
+-              "<\\|start\\|>assistant( to=(?!self<\\|message\\|>)(?!commentary<\\|message\\|>)(?!user<\\|message\\|>)[^<]*?<\\|message\\|>)" },
+-        };
+-    }
+-
+-    return data;
+-}
+diff --git a/common/parsers/muse.cpp b/common/parsers/muse.cpp
+new file mode 100644
+index 0000000..ef8c715
+--- /dev/null
++++ b/common/parsers/muse.cpp
+@@ -0,0 +1,188 @@
++#include "parsers.h"
++
++namespace {
++
++struct muse_dialect final : common_chat_dialect {
++    bool is_freeform_reasoning;
++
++    explicit muse_dialect(bool is_freeform_reasoning)
++        : is_freeform_reasoning(is_freeform_reasoning) {}
++
++    const char * name() const override { return "Muse"; }
++
++    void adjust_caps(chat_template_caps & caps) const override {
++        // Muse Glimmer interpolates reasoning_strength verbatim without validating it;
++        // Muse Spark and Muse Glimmer 1.5 define reasoning_effort_map, which caps_get infers directly.
++        if (is_freeform_reasoning) {
++            jinja::caps_set_reasoning_effort_levels(caps, { "low", "medium", "high", "xhigh" });
++        }
++    }
++
++    common_chat_params init(
++            const common_chat_template & tmpl,
++            const autoparser::generation_params & inputs) const override;
++};
++
++// Muse Glimmer and Muse Spark parser.
++// The assistant turn is a list of messages:
++//   <|start|>assistant to=self<|message|>REASONING<|eom|>
++//   <|start|>assistant to=commentary<|message|>CONTENT<|eom|>
++//   <|start|>assistant to=NAME<|message|><atem:function_calls>...</atem:function_calls><|eom|>
++//   <|start|>assistant to=user<|message|>CONTENT<|eom|>
++common_chat_params muse_dialect::init(
++        const common_chat_template & tmpl,
++        const autoparser::generation_params & inputs) const {
++    common_chat_params data;
++
++    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
++    data.generation_prompt = "<|start|>assistant";
++    data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
++    data.supports_thinking = true;
++
++    data.thinking_start_tag = "<|start|>assistant to=self<|message|>";
++    data.thinking_end_tags  = {"<|eom|>"};
++
++    data.preserved_tokens = {
++        "<|start|>", "<|message|>", "<|eom|>",
++        // ATEM tool-call markup emitted on " to=<tool>" turns.
++        "<atem:function_calls>", "<atem:invoke", "<atem:parameter", "</atem:parameter>",
++        "</atem:invoke>", "</atem:function_calls>",
++    };
++
++    data.message_delimiters = {
++        { COMMON_CHAT_ROLE_ASSISTANT, "<|start|>assistant" },
++        { COMMON_CHAT_ROLE_USER,      "<|start|>user"      },
++        { COMMON_CHAT_ROLE_SYSTEM,    "<|start|>system"    },
++        { COMMON_CHAT_ROLE_TOOL,      "<|start|>tool"      },
++    };
++
++    if (inputs.has_continuation()) {
++        const auto & msg = inputs.continue_msg;
++
++        data.generation_prompt = "<|start|>assistant to=self<|message|>" + msg.reasoning_content;
++        if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
++            data.generation_prompt += "<|eom|><|start|>assistant to=user<|message|>" + msg.render_content();
++        }
++
++        data.prompt.append(data.generation_prompt);
++    }
++
++    auto extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
++
++    auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
++    auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
++    // Constrained grammar whenever tools are offered or a response format is requested.
++    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
++
++    data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
++        auto start_token = p.token("<|start|>");
++        auto message     = p.token("<|message|>");
++        auto eom         = p.token("<|eom|>");
++        auto start       = p.rule("start", start_token + p.literal("assistant"));
++
++        if (!extract_reasoning && !include_grammar) {
++            return start + p.content(p.rest());
++        }
++
++        if (extract_reasoning) {
++            p.rule("analysis", p.literal(" to=self") + message + p.reasoning(p.until(eom)) + eom);
++        } else {
++            p.rule("analysis", p.literal(" to=self") + message + p.content(p.until(eom)) + eom);
++        }
++        auto analysis = p.ref("analysis");
++
++        auto preamble = p.rule("preamble", p.literal(" to=commentary") + message + p.content(p.until(eom)) + eom);
++
++        auto aside = p.rule("aside", analysis | preamble);
++
++        auto recipient  = p.optional(p.literal(" to=user"));
++        auto final_msg  = p.rule("final", recipient + message + p.content(p.until(eom)));
++
++        if (has_response_format) {
++            auto response_json   = p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema));
++            auto response_format = p.rule("response-format",
++                recipient + message +
++                ((p.literal("```json") + p.space() + response_json + p.space() + p.literal("```")) | response_json));
++
++            return p.zero_or_more(start + analysis) + start + response_format;
++        }
++
++        if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
++            auto string_value = p.through(p.tool_arg_string_value(p.until("</atem:parameter>")),
++                                        p.tool_arg_close(p.literal("</atem:parameter>")));
++
++            auto tool_choice = p.choice();
++            foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
++                const auto &      function = tool.at("function");
++                const std::string name     = function.at("name");
++
++                std::vector<common_peg_parser> arg_rules;
++                foreach_parameter(function, [&](size_t param_index, const common_chat_schema_property & prop, const common_chat_schema_document_ptr & doc) {
++                    auto value_parser = p.eps();
++                    if (prop.schema->may_be_string()) {
++                        value_parser = string_value;
++                    } else {
++                        value_parser = p.tool_arg_json_value(
++                                p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index) + "-schema", doc, *prop.schema))
++                            + p.tool_arg_close(p.literal("</atem:parameter>"));
++                    }
++
++                    arg_rules.push_back(p.tool_arg(
++                        p.tool_arg_open(p.literal("<atem:parameter name=\"") + p.tool_arg_name(p.literal(prop.name)) + p.literal("\">")) +
++                        value_parser));
++                });
++
++                auto args = p.eps();
++                if (!arg_rules.empty()) {
++                    args = p.zero_or_more(p.choice(arg_rules) + p.space());
++                }
++
++                auto open = p.tool_open(start_token + p.literal("assistant to=") + p.tool_name(p.literal(name)) + message);
++                auto body = p.rule("tool-" + std::to_string(tool_index),
++                    p.literal("<atem:function_calls>") + p.space() + p.literal("<atem:invoke name=\"" + name + "\">") + p.space()
++                    << p.tool_args(args)
++                    << p.tool_close(p.literal("</atem:invoke>") + p.space() + p.literal("</atem:function_calls>")));
++
++                tool_choice |= open + body;
++            });
++
++            auto more       = inputs.parallel_tool_calls ? p.zero_or_more(eom + tool_choice) : p.eps();
++            auto tool_calls = p.rule("tool-calls", tool_choice + more);
++
++            if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
++                // Limit to a single analysis channel before a tool call.
++                return p.optional(start + analysis) + tool_calls;
++            }
++
++            auto trailing_calls = p.optional(eom + tool_calls);
++            return p.zero_or_more(start + aside) + (tool_calls | (start + final_msg + trailing_calls));
++        }
++
++        return p.zero_or_more(start + aside) + start + final_msg;
++    });
++
++    if (include_grammar) {
++        // Every message starts with a recipient header, so the grammar is not lazy.
++        // The model cannot generate a recipient that is not self, commentary, user, or a tool.
++        data.grammar_lazy = false;
++        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
++            data.parser.build_grammar(builder);
++        });
++    }
++
++    return data;
++}
++
++} // namespace
++
++std::unique_ptr<common_chat_dialect> common_chat_dialect_muse(const common_chat_template & tmpl) {
++    const auto & src = tmpl.source();
++    // Muse Glimmer and Muse Spark format using " to=<recipient>" recipients and <|eom|>/<|eot|> message terminators.
++    if (src.find("<atem:function_calls>") != std::string::npos && src.find("<|eom|>") != std::string::npos) {
++        const bool is_freeform_reasoning =
++            src.find("reasoning_strength") != std::string::npos &&
++            src.find("reasoning_effort_map") == std::string::npos;
++        return std::make_unique<muse_dialect>(is_freeform_reasoning);
++    }
++    return nullptr;
++}
+diff --git a/common/parsers/olala.cpp b/common/parsers/olala.cpp
+index 63ef052..17f665c 100644
+--- a/common/parsers/olala.cpp
++++ b/common/parsers/olala.cpp
+@@ -4,8 +4,23 @@
+ //   analysis (reasoning), final (answer), then tools when the model calls some:
+ //   <toolcalls><call id="{id}"><name>{name}</name><arguments>{json}</arguments></call>...</toolcalls>
+ // The generation prompt opens the analysis channel, and closes it right away when reasoning is disabled.
+-common_chat_params common_chat_params_init_olala(const common_chat_template &          tmpl,
+-                                                 const autoparser::generation_params & inputs) {
++namespace {
++
++struct olala_dialect final : common_chat_dialect {
++    const char * name() const override { return "Olala"; }
++
++    void adjust_caps(chat_template_caps & caps) const override {
++        jinja::caps_set_reasoning_effort_levels(caps, { "none", "low", "medium", "high" });
++    }
++
++    common_chat_params init(
++            const common_chat_template & tmpl,
++            const autoparser::generation_params & inputs) const override;
++};
++
++common_chat_params olala_dialect::init(
++        const common_chat_template & tmpl,
++        const autoparser::generation_params & inputs) const {
+     common_chat_params data;
+ 
+     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+@@ -106,3 +121,14 @@ common_chat_params common_chat_params_init_olala(const common_chat_template &
+ 
+     return data;
+ }
++
++} // namespace
++
++std::unique_ptr<common_chat_dialect> common_chat_dialect_olala(const common_chat_template & tmpl) {
++    const auto & src = tmpl.source();
++    // Olala: <|channel_start|>{analysis,final,tools}<|content|>...<|channel_end|>, XML tool calls with JSON arguments
++    if (src.find("<|channel_start|>") != std::string::npos && src.find("<toolcalls>") != std::string::npos) {
++        return std::make_unique<olala_dialect>();
++    }
++    return nullptr;
++}
+diff --git a/common/parsers/parsers.h b/common/parsers/parsers.h
+index 4c620b4..25fb5e7 100644
+--- a/common/parsers/parsers.h
++++ b/common/parsers/parsers.h
+@@ -41,51 +41,46 @@ std::string common_chat_template_generation_prompt_impl(
+ 
+ bool is_lfm2_template(const std::string & src);
+ 
+-bool is_inkling_template(const std::string & src);
++std::unique_ptr<common_chat_dialect> common_chat_dialect_apertus_1_5(const common_chat_template & tmpl);
+ 
+-common_chat_params common_chat_params_init_apertus_1_5(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
++std::unique_ptr<common_chat_dialect> common_chat_dialect_cohere2moe(const common_chat_template & tmpl);
+ 
+-common_chat_params common_chat_params_init_cohere2moe(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
++std::unique_ptr<common_chat_dialect> common_chat_dialect_deepseek_v3_2(const common_chat_template & tmpl);
+ 
+-common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
++std::unique_ptr<common_chat_dialect> common_chat_dialect_functionary_v3_2(const common_chat_template & tmpl);
+ 
+-common_chat_params common_chat_params_init_functionary_v3_2(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
++std::unique_ptr<common_chat_dialect> common_chat_dialect_gemma4(const common_chat_template & tmpl);
+ 
+-common_chat_params common_chat_params_init_gemma4(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
++std::unique_ptr<common_chat_dialect> common_chat_dialect_gigachat_v3(const common_chat_template & tmpl);
+ 
+-common_chat_params common_chat_params_init_gigachat_v3(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
++std::unique_ptr<common_chat_dialect> common_chat_dialect_gpt_oss(const common_chat_template & tmpl);
+ 
+-common_chat_params common_chat_params_init_gpt_oss(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
++std::unique_ptr<common_chat_dialect> common_chat_dialect_harmony_xml(const common_chat_template & tmpl);
+ 
+-common_chat_params common_chat_params_init_harmony_xml(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
++std::unique_ptr<common_chat_dialect> common_chat_dialect_inkling(const common_chat_template & tmpl);
+ 
+-common_chat_params common_chat_params_init_inkling(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
++std::unique_ptr<common_chat_dialect> common_chat_dialect_k2_horizon(const common_chat_template & tmpl);
+ 
+-common_chat_params common_chat_params_init_k2_horizon(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
++std::unique_ptr<common_chat_dialect> common_chat_dialect_kimi_k2(const common_chat_template & tmpl);
+ 
+-common_chat_params common_chat_params_init_kimi_k2(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
++std::unique_ptr<common_chat_dialect> common_chat_dialect_kimi_k3(const common_chat_template & tmpl);
+ 
+-common_chat_params common_chat_params_init_kimi_k3(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
++std::unique_ptr<common_chat_dialect> common_chat_dialect_ling3(const common_chat_template & tmpl);
+ 
+-common_chat_params common_chat_params_init_ling3(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
++std::unique_ptr<common_chat_dialect> common_chat_dialect_lfm2(const common_chat_template & tmpl);
+ 
+-// tool_list_tokens preserves the LFM2 system tool-list markers; LFM2.5 renders without them
+-common_chat_params common_chat_params_init_lfm2(const common_chat_template & tmpl, const autoparser::generation_params & inputs, bool tool_list_tokens);
++std::unique_ptr<common_chat_dialect> common_chat_dialect_llm_jp_harmony(const common_chat_template & tmpl);
+ 
+-common_chat_params common_chat_params_init_llm_jp_harmony(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
++std::unique_ptr<common_chat_dialect> common_chat_dialect_minicpm5(const common_chat_template & tmpl);
+ 
+-common_chat_params common_chat_params_init_minicpm5(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
++std::unique_ptr<common_chat_dialect> common_chat_dialect_minimax_m3(const common_chat_template & tmpl);
+ 
+-common_chat_params common_chat_params_init_minimax_m3(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
++std::unique_ptr<common_chat_dialect> common_chat_dialect_ministral_3(const common_chat_template & tmpl);
+ 
+-common_chat_params common_chat_params_init_ministral_3(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
++std::unique_ptr<common_chat_dialect> common_chat_dialect_muse(const common_chat_template & tmpl);
+ 
+-common_chat_params common_chat_params_init_muse_glimmer(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
++std::unique_ptr<common_chat_dialect> common_chat_dialect_olala(const common_chat_template & tmpl);
+ 
+-common_chat_params common_chat_params_init_muse_spark(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
++std::unique_ptr<common_chat_dialect> common_chat_dialect_qwen3_coder(const common_chat_template & tmpl);
+ 
+-common_chat_params common_chat_params_init_olala(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
+-
+-common_chat_params common_chat_params_init_qwen3_coder(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
+-
+-common_chat_params common_chat_params_init_translate_gemma(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
++std::unique_ptr<common_chat_dialect> common_chat_dialect_translate_gemma(const common_chat_template & tmpl);
+diff --git a/common/parsers/qwen3-coder.cpp b/common/parsers/qwen3-coder.cpp
+index 500922f..7c19d21 100644
+--- a/common/parsers/qwen3-coder.cpp
++++ b/common/parsers/qwen3-coder.cpp
+@@ -1,7 +1,18 @@
+ #include "parsers.h"
+ 
+-common_chat_params common_chat_params_init_qwen3_coder(const common_chat_template &          tmpl,
+-                                                              const autoparser::generation_params & inputs) {
++namespace {
++
++struct qwen3_coder_dialect final : common_chat_dialect {
++    const char * name() const override { return "Qwen3-Coder"; }
++
++    common_chat_params init(
++            const common_chat_template & tmpl,
++            const autoparser::generation_params & inputs) const override;
++};
++
++common_chat_params qwen3_coder_dialect::init(
++        const common_chat_template & tmpl,
++        const autoparser::generation_params & inputs) const {
+     common_chat_params data;
+ 
+     const std::string GEN_PREFIX = "<|im_start|>assistant\n";
+@@ -210,3 +221,18 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+ 
+     return data;
+ }
++
++} // namespace
++
++std::unique_ptr<common_chat_dialect> common_chat_dialect_qwen3_coder(const common_chat_template & tmpl) {
++    const auto & src = tmpl.source();
++    // Qwen3-Coder XML tool calls, also used by Nemotron Nano 3, Qwen3.5 and StepFun-3.5-Flash
++    if (src.find("<tool_call>") != std::string::npos &&
++        src.find("<function=") != std::string::npos &&
++        src.find("<parameter=") != std::string::npos &&
++        // Exclude models that don't use \n between tags
++        src.find("'<tool_call><function=' ~ tool_call.name ~ '>'") == std::string::npos) {
++        return std::make_unique<qwen3_coder_dialect>();
++    }
++    return nullptr;
++}
+diff --git a/common/parsers/sources.cmake b/common/parsers/sources.cmake
+index 9a7b66e..85631b0 100644
+--- a/common/parsers/sources.cmake
++++ b/common/parsers/sources.cmake
+@@ -21,8 +21,7 @@ set(LLAMA_CHAT_PARSERS_SOURCES
+     ${CMAKE_CURRENT_LIST_DIR}/minicpm5.cpp
+     ${CMAKE_CURRENT_LIST_DIR}/minimax-m3.cpp
+     ${CMAKE_CURRENT_LIST_DIR}/ministral3.cpp
+-    ${CMAKE_CURRENT_LIST_DIR}/muse-glimmer.cpp
+-    ${CMAKE_CURRENT_LIST_DIR}/muse-spark.cpp
++    ${CMAKE_CURRENT_LIST_DIR}/muse.cpp
+     ${CMAKE_CURRENT_LIST_DIR}/olala.cpp
+     ${CMAKE_CURRENT_LIST_DIR}/qwen3-coder.cpp
+     ${CMAKE_CURRENT_LIST_DIR}/translate-gemma.cpp
+diff --git a/common/parsers/translate-gemma.cpp b/common/parsers/translate-gemma.cpp
+index 58c203f..364e8d5 100644
+--- a/common/parsers/translate-gemma.cpp
++++ b/common/parsers/translate-gemma.cpp
+@@ -2,9 +2,19 @@
+ #include "log.h"
+ 
+ // TranslateGemma does not support tools or reasoning, it only needs user messages in its own content schema
+-common_chat_params common_chat_params_init_translate_gemma(
++namespace {
++
++struct translate_gemma_dialect final : common_chat_dialect {
++    const char * name() const override { return "TranslateGemma"; }
++
++    common_chat_params init(
++            const common_chat_template & tmpl,
++            const autoparser::generation_params & inputs) const override;
++};
++
++common_chat_params translate_gemma_dialect::init(
+         const common_chat_template & tmpl,
+-        const autoparser::generation_params & inputs) {
++        const autoparser::generation_params & inputs) const {
+ 
+     common_chat_params data;
+ 
+@@ -60,3 +70,15 @@ common_chat_params common_chat_params_init_translate_gemma(
+ 
+     return data;
+ }
++
++} // namespace
++
++std::unique_ptr<common_chat_dialect> common_chat_dialect_translate_gemma(const common_chat_template & tmpl) {
++    const auto & src = tmpl.source();
++    // TranslateGemma - user content must follow a custom schema with language codes
++    if (src.find("[source_lang_code]") != std::string::npos &&
++        src.find("[target_lang_code]") != std::string::npos) {
++        return std::make_unique<translate_gemma_dialect>();
++    }
++    return nullptr;
++}
+diff --git a/models/templates/muse-glimmer-1.5.jinja b/models/templates/muse-glimmer-1.5.jinja
+new file mode 100644
+index 0000000..57cf3bf
+--- /dev/null
++++ b/models/templates/muse-glimmer-1.5.jinja
+@@ -0,0 +1,290 @@
++{%- set tools = tools | default(none) -%}
++{%- set add_generation_prompt = add_generation_prompt | default(false) -%}
++{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}
++{%- set cutoff_date = cutoff_date | default('2026-02-28') -%}
++{%- set current_date = current_date | default(strftime_now('%Y-%m-%d') if strftime_now is defined else none) -%}
++{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}
++{%- if not (reasoning_effort is string and reasoning_effort in reasoning_effort_map) -%}
++    {{- raise_exception('Unsupported reasoning_effort: ' ~ reasoning_effort ~ '. Expected one of: low, medium, high, xhigh.') -}}
++{%- endif -%}
++{%- set deferred_render_mode = deferred_render_mode | default('tool_name_and_description') -%}
++
++{#- Neutralise control sequences in caller-supplied text so it cannot be
++    tokenized as structure. "<|" is broken because every special token has the
++    form "<|...|>"; the bare media placeholders are broken because the
++    multimodal processor rewrites them positionally and a literal one in text
++    would desynchronise placeholders from the attached media. -#}
++{%- macro esc(value) -%}
++    {{- value | string
++        | replace('<|', '< |')
++        | replace('<image>', '< image>')
++        | replace('<video>', '< video>') -}}
++{%- endmacro -%}
++
++{%- macro esc_header(value) -%}
++    {{- esc(value) | replace('\r', ' ') | replace('\n', ' ') -}}
++{%- endmacro -%}
++
++{%- macro esc_attr(value) -%}
++    {{- esc_header(value)
++        | replace('&', '&amp;')
++        | replace('"', '&quot;')
++        | replace("'", '&#39;')
++        | replace('<', '&lt;')
++        | replace('>', '&gt;') -}}
++{%- endmacro -%}
++
++{%- macro render_content(content) -%}
++    {%- if content is string -%}
++        {{- esc(content) -}}
++    {%- elif content is not none -%}
++        {%- for part in content -%}
++            {%- set part_type = part.get('type', '') -%}
++            {%- if part_type in ['image', 'input_image', 'image_url'] -%}
++                {{- '<|patch|>' -}}
++            {%- elif part_type in ['video', 'input_video', 'video_url'] -%}
++                {{- '<|video|>' -}}
++            {%- elif part_type in ['text', 'input_text', 'output_text'] -%}
++                {{- esc(part.get('text', '')) -}}
++            {%- endif -%}
++        {%- endfor -%}
++    {%- endif -%}
++{%- endmacro -%}
++
++{%- macro render_atem(tc) -%}
++    {%- set args = tc.function.arguments -%}
++    {%- if args is not mapping -%}
++        {{- raise_exception('This chat template requires tool_call.function.arguments to be a dict (mapping). The jinja sandbox has no JSON parser, so deserialize the arguments string before calling apply_chat_template.') -}}
++    {%- endif -%}
++    {{- '<atem:function_calls>\n<atem:invoke name="' -}}{{- esc_attr(tc.function.name) -}}{{- '">\n' -}}
++    {%- for k, v in args.items() -%}
++        {{- '<atem:parameter name="' -}}{{- esc_attr(k) -}}{{- '">' -}}
++        {%- if v is boolean -%}
++            {%- if v -%}
++                true
++            {%- else -%}
++                false
++            {%- endif -%}
++        {%- elif v is none -%}
++            null
++        {%- elif v is mapping or (v is iterable and v is not string) -%}
++            {{- esc(v | tojson) -}}
++        {%- else -%}
++            {{- esc(v) -}}
++        {%- endif -%}
++        {{- '</atem:parameter>\n' -}}
++    {%- endfor -%}
++    {{- '</atem:invoke>\n</atem:function_calls>' -}}
++{%- endmacro -%}
++
++{#- One function line, as the training renderer prints it. Deferred: name plus description and annotation
++    (tool_name_and_description) or annotation only (tool_name_only). Full: "additionalProperties": false is added
++    when the schema lacks it, and empty parameters become an empty object schema. -#}
++{%- macro fn_line(name, fn, deferred) -%}
++    {%- set desc = fn.description if fn.description is defined and fn.description else '' -%}
++    {%- set p = fn.parameters if fn.parameters is defined and fn.parameters else {} -%}
++    {%- if deferred -%}
++        {%- set desc = ('' if deferred_render_mode == 'tool_name_only' else desc ~ ' ') ~ '[deferred: use tool_search to load full schema]' -%}
++        {{- '\n{"name": ' ~ esc(name | tojson) ~ ', "description": ' ~ esc(desc | tojson) ~ ', "defer_loading": true}' -}}
++    {%- else -%}
++        {%- if p is mapping and p | length == 0 -%}
++            {%- set p = '{"type": "object", "properties": {}, "additionalProperties": false}' -%}
++        {%- elif p is mapping and 'additionalProperties' not in p -%}
++            {%- set p = (p | tojson)[:-1] ~ ', "additionalProperties": false}' -%}
++        {%- else -%}
++            {%- set p = p | tojson -%}
++        {%- endif -%}
++        {{- '\n{"name": ' ~ esc(name | tojson) ~ ', "description": ' ~ esc(desc | tojson) ~ ', "parameters": ' ~ esc(p) ~ '}' -}}
++    {%- endif -%}
++{%- endmacro -%}
++
++{#- tools: OpenAI function tools, plus namespace tools {"type": "namespace", "name", "description", "defer_loading",
++    "tools": [function, ...]}. In a deferred namespace, functions without their own flag inherit the deferral; only
++    when some are true and some explicitly false do the explicitly eager ones keep their full schema. -#}
++{%- macro render_tool_defs(tools) -%}
++    {{- 'In this environment you have access to a set of tools you can use to answer the user\'s question.\n\n' -}}
++    {{- 'You can invoke a function by writing a "<atem:function_calls>" block like the following:\n' -}}
++    {{- '<atem:function_calls>\n<atem:invoke name="$FUNCTION_NAME">\n<atem:parameter name="$PARAMETER_NAME">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n' -}}
++    {{- 'String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n' -}}
++    {{- 'Here are the functions available in JSONSchema format:\n' -}}
++    {%- set td = namespace(meta='', fns='', loose=false) -%}
++    {%- for tool in tools -%}
++        {%- if tool.type is defined and tool.type == 'namespace' -%}
++            {%- set ns_deferred = tool.defer_loading is defined and tool.defer_loading -%}
++            {%- set ns_desc = tool.description if tool.description is defined and tool.description else '' -%}
++            {%- set members = tool.tools if tool.tools is defined and tool.tools else [] -%}
++            {%- set flags = namespace(t=false, f=false) -%}
++            {%- for m in members -%}
++                {%- set d = (m.function if m.function is defined else m).defer_loading -%}
++                {%- set flags.t = flags.t or d is not sameas false -%}
++                {%- set flags.f = flags.f or d is sameas false -%}
++            {%- endfor -%}
++            {%- if ns_deferred -%}
++                {%- set ns_desc = '[deferred: use tool_search to load descriptions and schemas]' if deferred_render_mode == 'tool_name_only' else (ns_desc ~ ' ' if ns_desc else '') ~ '[deferred: use tool_search to discover functions]' -%}
++            {%- endif -%}
++            {%- set td.meta = td.meta ~ '\n{"name": ' ~ esc(tool.name | tojson) ~ ', "description": ' ~ esc(ns_desc | tojson) ~ (', "has_deferred_functions": true}' if ns_deferred else '}') -%}
++            {%- for m in members -%}
++                {%- set mfn = m.function if m.function is defined else m -%}
++                {%- set eager = flags.t and flags.f and mfn.defer_loading is defined and mfn.defer_loading is sameas false -%}
++                {%- if not ns_deferred or eager or deferred_render_mode == 'tool_name_only' -%}
++                    {%- set td.fns = td.fns ~ fn_line(tool.name ~ '.' ~ mfn.name, mfn, (not eager) if ns_deferred else (mfn.defer_loading is defined and mfn.defer_loading)) -%}
++                {%- endif -%}
++            {%- endfor -%}
++        {%- else -%}
++            {%- set fn = tool.function if tool.function is defined else tool -%}
++            {%- set td.meta = td.meta ~ ('' if td.loose else '\n{"name": "", "description": ""}') -%}
++            {%- set td.loose = true -%}
++            {%- set td.fns = td.fns ~ fn_line(fn.name, fn, fn.defer_loading is defined and fn.defer_loading) -%}
++        {%- endif -%}
++    {%- endfor -%}
++    {{- '// Tool metadata' ~ td.meta ~ '\n// Function schemas' ~ td.fns -}}
++    {{- '\n\n' -}}
++    {{- 'Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n' -}}
++    {{- '(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n' -}}
++    {{- 'to=example_tool_name_1.example_function_name_1\n\n' -}}
++    {{- '<atem:function_calls>\n<atem:invoke name="example_tool_name_1.example_function_name_1">\n' -}}
++    {{- '<atem:parameter name="example_parameter_1">value_1</atem:parameter>\n' -}}
++    {{- '</atem:invoke>\n</atem:function_calls>\n\n' -}}
++    {{- 'to=example_tool_name_2.example_function_name_2\n\n' -}}
++    {{- '<atem:function_calls>\n<atem:invoke name="example_tool_name_2.example_function_name_2">\n' -}}
++    {{- '<atem:parameter name="example_parameter_2">This is the value for the second parameter\nthat can span\n"multiple" lines\n</atem:parameter>\n' -}}
++    {{- '<atem:parameter name="example_parameter_3">value_3</atem:parameter>\n' -}}
++    {{- '</atem:invoke>\n</atem:function_calls>\n\n' -}}
++    {{- 'Tool Use Constraints:\n' -}}
++    {{- 'You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.' -}}
++{%- endmacro -%}
++
++{%- macro render_valid_recipients(tools) -%}
++    {%- set rns = namespace(recipients=[]) -%}
++    {{- 'Use the appropriate recipient for each message:\n\n' -}}
++    {%- set rns.recipients = rns.recipients + ['"self"'] -%}
++    {{- '- "self": private reasoning and tool planning.\n' -}}
++    {%- set rns.recipients = rns.recipients + ['"commentary"'] -%}
++    {{- '- "commentary": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n' -}}
++    {%- if tools -%}
++        {%- set rt = namespace(first=none, names=[]) -%}
++        {%- for tool in tools -%}
++            {%- if tool.type is defined and tool.type == 'namespace' -%}
++                {%- set rt.names = rt.names + [tool.name ~ '.*'] -%}
++            {%- elif rt.first is none -%}
++                {%- set rt.first = (tool.function if tool.function is defined else tool).name -%}
++                {%- set rt.names = rt.names + ['[func_name] (e.g., ' ~ rt.first ~ ')'] -%}
++            {%- endif -%}
++        {%- endfor -%}
++        {#- Sorted by code point, as the training renderer does. -#}
++        {%- for name in rt.names | unique(case_sensitive=true) | sort(case_sensitive=true) -%}
++            {%- set rns.recipients = rns.recipients + ['"' ~ esc_header(name) ~ '"'] -%}
++        {%- endfor -%}
++        {{- '- "tool" or "[tool name]": the name of the tool to call.\n' -}}
++    {%- endif -%}
++    {%- set rns.recipients = rns.recipients + ['"user"'] -%}
++    {{- '- "user": messages that end the assistant turn, such as a completed response or clarification question that waits for the user\'s reply; do not use for pre-tool updates or partial responses.\n' -}}
++    {{- '\n# Valid recipients: ' ~ rns.recipients | join(', ') ~ '.' -}}
++{%- endmacro -%}
++
++{{- bos_token -}}
++{%- set ns = namespace(instructions=none, rest=messages) -%}
++{%- if messages and messages[0]['role'] in ['system', 'developer'] -%}
++    {%- set ns.instructions = render_content(messages[0]['content'])
++          | replace('Reasoning effort', 'Reasoning strength')
++          | replace('Reasoning Effort', 'Reasoning Strength')
++          | replace('reasoning effort', 'reasoning strength')
++          | replace('REASONING EFFORT', 'REASONING STRENGTH') -%}
++    {%- set ns.rest = messages[1:] -%}
++{%- endif -%}
++{%- set sys = namespace(parts=['You are an open source large language model trained by Meta Superintelligence Labs', 'Knowledge cutoff: ' ~ cutoff_date ~ '.']) -%}
++{%- if current_date -%}
++    {%- set sys.parts = sys.parts + ['Current date: ' ~ current_date ~ '.'] -%}
++{%- endif -%}
++{%- if ns.instructions -%}
++    {%- set sys.parts = sys.parts + [ns.instructions] -%}
++{%- endif -%}
++{%- if tools -%}
++    {%- set sys.parts = sys.parts + [render_tool_defs(tools) | trim] -%}
++{%- endif -%}
++{%- if response_format is defined and response_format is mapping and response_format.get('type') == 'json_schema' and response_format.get('json_schema') is mapping and response_format.json_schema.get('schema') is mapping -%}
++    {%- set sys.parts = sys.parts + ["In your final response to the user's latest message the output must adhere to the following json schema: " ~ esc(response_format.json_schema.schema | tojson)] -%}
++{%- endif -%}
++{%- if 'reasoning strength:' not in ((ns.instructions if ns.instructions else '') | lower) -%}
++    {%- set sys.parts = sys.parts + ['Reasoning strength: ' ~ reasoning_effort_map[reasoning_effort] ~ '.'] -%}
++{%- endif -%}
++{%- set sys.parts = sys.parts + [render_valid_recipients(tools) | trim] -%}
++{{- '<|start|>system<|message|>' ~ sys.parts | join('\n\n') ~ '<|eot|>' -}}
++{%- for message in ns.rest -%}
++    {%- set role = message['role'] -%}
++    {%- set end_token = '<|eom|>' if (not loop.last and ns.rest[loop.index0 + 1]['role'] == role) else '<|eot|>' -%}
++    {%- if role in ['system', 'developer'] -%}
++        {{- '<|start|>' + role + '<|message|>' -}}
++        {{- render_content(message['content']) -}}
++        {{- '<|eot|>' -}}
++    {%- elif role == 'user' -%}
++        {{- '<|start|>user<|message|>' -}}
++        {%- if message.get('render_timestamp') and message.get('timestamp') -%}
++            {%- set ts = message['timestamp'] -%}
++            {%- if ts is string -%}
++                {{- '[' ~ esc_header(ts) ~ '] ' -}}
++            {%- elif ts.strftime is defined -%}
++                {{- '[' ~ (ts.strftime('%a %Y-%m-%d %H:%M %Z') | trim) ~ '] ' -}}
++            {%- endif -%}
++        {%- endif -%}
++        {{- render_content(message['content']) -}}
++        {{- '<|eot|>' -}}
++    {%- elif role == 'tool' -%}
++        {%- set tname = message.get('name') -%}
++        {%- if not tname -%}
++            {%- set tcid = message.get('tool_call_id') -%}
++            {%- set tns = namespace(name=tcid if tcid else '') -%}
++            {%- for m in messages -%}
++                {%- if m.get('tool_calls') -%}
++                    {%- for tc in m['tool_calls'] -%}
++                        {%- if tcid is not none and tc.id is defined and tc.id == tcid -%}
++                            {%- set tns.name = tc.function.name -%}
++                        {%- endif -%}
++                    {%- endfor -%}
++                {%- endif -%}
++            {%- endfor -%}
++            {%- set tname = tns.name -%}
++        {%- endif -%}
++        {%- if not tname -%}
++            {{- raise_exception('tool message has no name and no matching tool_call_id') -}}
++        {%- endif -%}
++        {{- '<|start|>tool ' -}}{{- esc_header(tname) -}}{{- '<|message|><tool_output name="' -}}{{- esc_attr(tname) -}}{{- '">\n' -}}
++        {{- render_content(message['content']) -}}
++        {{- '\n</tool_output><|eot|>' -}}
++    {%- elif role == 'assistant' -%}
++        {%- generation %}
++        {%- set reasoning = message.get('reasoning_content') or message.get('reasoning') -%}
++        {%- if reasoning -%}
++            {{- '<|start|>assistant to=self<|message|>' -}}{{- esc(reasoning) -}}{{- '<|eom|>' -}}
++        {%- endif -%}
++        {%- set body = render_content(message.get('content')) -%}
++        {%- if message.get('tool_calls') -%}
++            {%- if body -%}
++                {{- '<|start|>assistant to=commentary<|message|>' + body + '<|eom|>' -}}
++            {%- endif -%}
++            {%- for tc in message['tool_calls'] -%}
++                {{- '<|start|>assistant to=' -}}{{- esc_header(tc.function.name) -}}{{- '<|message|>' -}}
++                {{- render_atem(tc) -}}
++                {{- (end_token if loop.last else '<|eom|>') -}}
++            {%- endfor -%}
++        {%- elif body or not reasoning -%}
++            {%- set recipient = message.get('recipient') or 'user' -%}
++            {%- if recipient == 'user' -%}
++                {%- set end_turn = true -%}
++            {%- elif recipient in ['self', 'commentary'] -%}
++                {%- set end_turn = false -%}
++            {%- elif message.get('end_turn') is not none -%}
++                {%- set end_turn = message.get('end_turn') -%}
++            {%- else -%}
++                {%- set end_turn = false -%}
++            {%- endif -%}
++            {{- '<|start|>assistant to=' -}}{{- esc_header(recipient) -}}{{- '<|message|>' -}}
++            {{- body -}}
++            {{- ('<|eot|>' if end_turn else '<|eom|>') -}}
++        {%- endif -%}
++        {%- endgeneration %}
++    {%- endif -%}
++{%- endfor -%}
++{%- if add_generation_prompt -%}
++    {{- '<|start|>assistant' -}}
++{%- endif -%}
+diff --git a/tests/test-chat-auto-parser.cpp b/tests/test-chat-auto-parser.cpp
+index 563250d..23cecb9 100644
+--- a/tests/test-chat-auto-parser.cpp
++++ b/tests/test-chat-auto-parser.cpp
+@@ -450,11 +450,10 @@ static int debug_single_template(const debug_options & opts) {
+ 
+         generation_params params = prepare_debug_params(opts, tools);
+         common_chat_params            parser_data;
+-        if (std::optional<common_chat_params> spec_tmpl =
+-                common_chat_try_specialized_template(chat_template, params)) {
++        if (chat_template.dialect) {
+             LOG_ERR("\n");
+             LOG_ERR("This template uses a specialized parser, analysis results will not be available.\n");
+-            parser_data = *spec_tmpl;
++            parser_data = chat_template.dialect->init(chat_template, params);
+         } else {
+             // Render template scenarios if requested
+             if (opts.input_message != input_message_type::NONE &&
+@@ -2428,7 +2427,7 @@ static json build_edit_tool() {
+ // Verifies that detect_user_start_marker / detect_assistant_start_marker
+ // return the correct boundary text between turns for every template that
+ // falls through to the differential autoparser (i.e. is not handled by a
+-// dedicated specialized template in common_chat_try_specialized_template).
++// dedicated dialect).
+ //
+ // Markers were deduced manually from the jinja sources in models/templates/.
+ // ============================================================================
+diff --git a/tests/test-chat.cpp b/tests/test-chat.cpp
+index ced03a0..2cee19f 100644
+--- a/tests/test-chat.cpp
++++ b/tests/test-chat.cpp
+@@ -7910,66 +7910,10 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
+             .run();
+     }
+ 
+-    // Olala format tests
+-    {
+-        auto tst = peg_tester("models/templates/OVHaiLLM-Olala-v1.0-mini.jinja", detailed_debug);
+-        tst.specials({ "<|im_start|>", "<|channel_start|>", "<|channel_end|>", "<|content|>" });
+-
+-        // The generation prompt opens the analysis channel, the answer follows in the final channel
+-        tst.test("I'm\nthinking<|channel_end|><|channel_start|>final<|content|>Hello, world!\nWhat's up?<|channel_end|>")
+-            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+-            .expect(message_assist_thoughts)
+-            .run();
+-
+-        // Without reasoning extraction the analysis channel stays in the content
+-        tst.test("I'm\nthinking<|channel_end|><|channel_start|>final<|content|>Hello, world!\nWhat's up?<|channel_end|>")
+-            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
+-            .expect_content("<|channel_start|>analysis<|content|>I'm\nthinking<|channel_end|>Hello, world!\nWhat's up?")
+-            .run();
+-
+-        // A tool call after an empty answer, its id is kept
+-        tst.test("I'm\nthinking<|channel_end|><|channel_start|>final<|content|><|channel_end|>"
+-                 "<|channel_start|>tools<|content|><toolcalls><call id=\"call_0\"><name>special_function</name>"
+-                 "<arguments>{\"arg1\": 1}</arguments></call></toolcalls><|channel_end|>")
+-            .tools({ special_function_tool })
+-            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+-            .expect_reasoning("I'm\nthinking")
+-            .expect_tool_calls({ { "special_function", R"({"arg1": 1})", "call_0" } })
+-            .run();
+-
+-        // Parallel calls, written over several lines
+-        tst.test("<|channel_end|><|channel_start|>tools<|content|><toolcalls>\n"
+-                 "    <call id=\"call_1\">\n        <name>special_function</name>\n        <arguments>{\"arg1\": 1}</arguments>\n    </call>\n"
+-                 "    <call id=\"call_2\">\n        <name>special_function_with_opt</name>\n        <arguments>{\"arg1\": 1, \"arg2\": 2}</arguments>\n    </call>\n"
+-                 "</toolcalls><|channel_end|>")
+-            .tools({ special_function_tool, special_function_tool_with_optional_param })
+-            .parallel_tool_calls(true)
+-            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+-            .expect_tool_calls({
+-                { "special_function", R"({"arg1": 1})", "call_1" },
+-                { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", "call_2" },
+-            })
+-            .run();
+-
+-        // Tool markup in the answer is content, not a call
+-        tst.test("<|channel_end|><|channel_start|>final<|content|>Call it like <toolcalls></toolcalls><|channel_end|>")
+-            .tools({ special_function_tool })
+-            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+-            .expect_content("Call it like <toolcalls></toolcalls>")
+-            .run();
+-
+-        // Structured output
+-        tst.test("I need JSON<|channel_end|><|channel_start|>final<|content|>" R"({"amount": 123.45, "date": "2025-12-03"})" "<|channel_end|>")
+-            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+-            .json_schema(invoice_schema)
+-            .expect_reasoning("I need JSON")
+-            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+-            .run();
+-    }
+-
+     // Muse Spark format tests
+     {
+         auto tst = peg_tester("models/templates/muse-spark.jinja", detailed_debug);
++        tst.specials({ "<|start|>", "<|message|>", "<|eom|>" });
+ 
+         const std::string call_markup =
+             "<atem:function_calls>\n"
+@@ -7979,14 +7923,14 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
+             "</atem:function_calls>";
+ 
+         // A plain answer behaves as it does for Muse Glimmer
+-        tst.test(" to=user<|message|>Hello, world!\nWhat's up?<|eot|>")
++        tst.test(" to=user<|message|>Hello, world!\nWhat's up?")
+             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+             .expect(message_assist)
+             .run();
+ 
+         // A commentary message is user facing content, not reasoning
+         tst.test(" to=commentary<|message|>Hello, world!\nWhat's up?<|eom|>"
+-                 "<|start|>assistant to=user<|message|>Done!<|eot|>")
++                 "<|start|>assistant to=user<|message|>Done!")
+             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+             .expect_content("Hello, world!\nWhat's up?Done!")
+             .run();
+@@ -8004,7 +7948,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
+         // Reasoning still reaches the reasoning channel with commentary in the picture
+         tst.test(" to=self<|message|>Thinking.<|eom|>"
+                  "<|start|>assistant to=commentary<|message|>Working on it.<|eom|>"
+-                 "<|start|>assistant to=user<|message|>Hello!<|eot|>")
++                 "<|start|>assistant to=user<|message|>Hello!")
+             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+             .expect_reasoning("Thinking.")
+             .expect_content("Working on it.Hello!")
+@@ -8027,6 +7971,138 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
+             .run();
+     }
+ 
++    // Muse Glimmer 1.5 format tests
++    {
++        auto tst = peg_tester("models/templates/muse-glimmer-1.5.jinja", detailed_debug);
++        tst.specials({ "<|start|>", "<|message|>", "<|eom|>" });
++
++        const std::string call_markup =
++            "<atem:function_calls>\n"
++            "<atem:invoke name=\"special_function\">\n"
++            "<atem:parameter name=\"arg1\">1</atem:parameter>\n"
++            "</atem:invoke>\n"
++            "</atem:function_calls>";
++
++        const std::string call_markup_with_opt =
++            "<atem:function_calls>\n"
++            "<atem:invoke name=\"special_function_with_opt\">\n"
++            "<atem:parameter name=\"arg1\">1</atem:parameter>\n"
++            "<atem:parameter name=\"arg2\">2</atem:parameter>\n"
++            "</atem:invoke>\n"
++            "</atem:function_calls>";
++
++        tst.test(" to=self<|message|>I'm\nthinking<|eom|>"
++                 "<|start|>assistant to=user<|message|>Hello, world!\nWhat's up?")
++            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
++            .expect(message_assist_thoughts)
++            .run();
++
++        // Commentary announces the work, then the tool call follows in the same generation
++        tst.test(" to=self<|message|>I'm\nthinking<|eom|>"
++                 "<|start|>assistant to=commentary<|message|>Let me look that up.<|eom|>"
++                 "<|start|>assistant to=special_function<|message|>" + call_markup)
++            .tools({ special_function_tool })
++            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
++            .expect_reasoning("I'm\nthinking")
++            .expect_content("Let me look that up.")
++            .expect_tool_calls({ { "special_function", R"({"arg1": 1})", {} } })
++            .expect_rules({ "tool-0", "tool-calls" })
++            .run();
++
++        // Required tool choice after a reasoning message, with no commentary in between
++        tst.test(" to=self<|message|>I'm\nthinking<|eom|>"
++                 "<|start|>assistant to=special_function<|message|>" + call_markup)
++            .tools({ special_function_tool })
++            .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
++            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
++            .expect(message_assist_call_thoughts)
++            .run();
++
++        // Parallel calls, one message per call, the first name is a prefix of the second
++        tst.test(" to=special_function<|message|>" + call_markup + "<|eom|>"
++                 "<|start|>assistant to=special_function_with_opt<|message|>" + call_markup_with_opt)
++            .tools({ special_function_tool, special_function_tool_with_optional_param })
++            .parallel_tool_calls(true)
++            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
++            .expect_tool_calls({
++                { "special_function", R"({"arg1": 1})", {} },
++                { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} },
++            })
++            .run();
++
++        tst.test(" to=special_function_with_opt<|message|>" + call_markup_with_opt)
++            .tools({ special_function_tool, special_function_tool_with_optional_param })
++            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
++            .expect_tool_calls({ { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} } })
++            .run();
++
++        // Structured output after a reasoning message
++        tst.test(" to=self<|message|>I need to output the invoice details in JSON<|eom|>"
++                 "<|start|>assistant to=user<|message|>" R"({"amount": 123.45, "date": "2025-12-03"})")
++            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
++            .json_schema(invoice_schema)
++            .expect_reasoning("I need to output the invoice details in JSON")
++            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
++            .run();
++    }
++
++    // Olala format tests
++    {
++        auto tst = peg_tester("models/templates/OVHaiLLM-Olala-v1.0-mini.jinja", detailed_debug);
++        tst.specials({ "<|im_start|>", "<|channel_start|>", "<|channel_end|>", "<|content|>" });
++
++        // The generation prompt opens the analysis channel, the answer follows in the final channel
++        tst.test("I'm\nthinking<|channel_end|><|channel_start|>final<|content|>Hello, world!\nWhat's up?<|channel_end|>")
++            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
++            .expect(message_assist_thoughts)
++            .run();
++
++        // Without reasoning extraction the analysis channel stays in the content
++        tst.test("I'm\nthinking<|channel_end|><|channel_start|>final<|content|>Hello, world!\nWhat's up?<|channel_end|>")
++            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
++            .expect_content("<|channel_start|>analysis<|content|>I'm\nthinking<|channel_end|>Hello, world!\nWhat's up?")
++            .run();
++
++        // A tool call after an empty answer, its id is kept
++        tst.test("I'm\nthinking<|channel_end|><|channel_start|>final<|content|><|channel_end|>"
++                 "<|channel_start|>tools<|content|><toolcalls><call id=\"call_0\"><name>special_function</name>"
++                 "<arguments>{\"arg1\": 1}</arguments></call></toolcalls><|channel_end|>")
++            .tools({ special_function_tool })
++            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
++            .expect_reasoning("I'm\nthinking")
++            .expect_tool_calls({ { "special_function", R"({"arg1": 1})", "call_0" } })
++            .run();
++
++        // Parallel calls, written over several lines
++        tst.test("<|channel_end|><|channel_start|>tools<|content|><toolcalls>\n"
++                 "    <call id=\"call_1\">\n        <name>special_function</name>\n        <arguments>{\"arg1\": 1}</arguments>\n    </call>\n"
++                 "    <call id=\"call_2\">\n        <name>special_function_with_opt</name>\n        <arguments>{\"arg1\": 1, \"arg2\": 2}</arguments>\n    </call>\n"
++                 "</toolcalls><|channel_end|>")
++            .tools({ special_function_tool, special_function_tool_with_optional_param })
++            .parallel_tool_calls(true)
++            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
++            .expect_tool_calls({
++                { "special_function", R"({"arg1": 1})", "call_1" },
++                { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", "call_2" },
++            })
++            .run();
++
++        // Tool markup in the answer is content, not a call
++        tst.test("<|channel_end|><|channel_start|>final<|content|>Call it like <toolcalls></toolcalls><|channel_end|>")
++            .tools({ special_function_tool })
++            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
++            .expect_content("Call it like <toolcalls></toolcalls>")
++            .run();
++
++        // Structured output
++        tst.test("I need JSON<|channel_end|><|channel_start|>final<|content|>" R"({"amount": 123.45, "date": "2025-12-03"})" "<|channel_end|>")
++            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
++            .json_schema(invoice_schema)
++            .expect_reasoning("I need JSON")
++            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
++            .run();
++    }
++
+     // GPT-OSS format tests
+     {
+         auto tst = peg_tester("models/templates/openai-gpt-oss-120b.jinja", detailed_debug);
+@@ -9955,8 +10031,12 @@ static void test_reasoning_effort_caps() {
+ 
+     assert_supports_effort("models/templates/deepseek-ai-DeepSeek-V4.jinja", true);
+     assert_supports_effort("models/templates/muse-glimmer.jinja", true);
++    assert_supports_effort("models/templates/muse-glimmer-1.5.jinja", true);
++    assert_supports_effort("models/templates/muse-spark.jinja", true);
+     assert_supports_effort("models/templates/tencent-Hy3.jinja", true);
+     assert_supports_effort("models/templates/openai-gpt-oss-120b.jinja", true);
++    assert_supports_effort("models/templates/llm-jp-llm-jp-4.1-8b-thinking.jinja", true);
++    assert_supports_effort("models/templates/OVHaiLLM-Olala-v1.0-mini.jinja", true);
+     assert_supports_effort("models/templates/upstage-Solar-Open-100B.jinja", true);
+     assert_supports_effort("models/templates/Cohere2MoE.jinja", true);
+     assert_supports_effort("models/templates/meta-llama-Llama-3.1-8B-Instruct.jinja", false);
+@@ -9967,17 +10047,18 @@ static void test_reasoning_effort_caps() {
+         assert_equals(json(expected).dump(), common_chat_templates_get_caps(tmpls.get()).at("reasoning_effort_levels").dump());
+     };
+ 
+-    const std::vector<std::string> all_levels = { "none", "minimal", "low", "medium", "high", "xhigh", "max" };
+-
+     assert_effort_levels("models/templates/deepseek-ai-DeepSeek-V4.jinja", { "max" });
+     assert_effort_levels("models/templates/deepseek-ai-DeepSeek-V4-Flash-0731.jinja", { "high", "max" });
+     assert_effort_levels("models/templates/IFM-K2-Horizon.jinja", { "low", "medium", "high" });
+     assert_effort_levels("models/templates/tencent-Hy3.jinja", { "low", "high" });
+     assert_effort_levels("models/templates/muse-spark.jinja", { "minimal", "low", "medium", "high" });
+     assert_effort_levels("models/templates/upstage-Solar-Open-100B.jinja", { "low" });
+-    assert_effort_levels("models/templates/muse-glimmer.jinja", all_levels);
++    assert_effort_levels("models/templates/muse-glimmer.jinja", { "low", "medium", "high", "xhigh" });
++    assert_effort_levels("models/templates/muse-glimmer-1.5.jinja", { "low", "medium", "high", "xhigh" });
+     assert_effort_levels("models/templates/Qwen4-35B-A3B.jinja", { "low", "high", "xhigh" });
+-    assert_effort_levels("models/templates/openai-gpt-oss-120b.jinja", all_levels);
++    assert_effort_levels("models/templates/openai-gpt-oss-120b.jinja", { "low", "medium", "high" });
++    assert_effort_levels("models/templates/llm-jp-llm-jp-4.1-8b-thinking.jinja", { "low", "medium", "high" });
++    assert_effort_levels("models/templates/OVHaiLLM-Olala-v1.0-mini.jinja", { "none", "low", "medium", "high" });
+     assert_effort_levels("models/templates/Cohere2MoE.jinja", { "none" });
+     assert_effort_levels("models/templates/thinkingmachines-Inkling-2-Small.jinja", { "none", "minimal", "low", "medium", "high", "max" });
+     assert_effort_levels("models/templates/Qwen-Qwen3-0.6B.jinja", {});
+@@ -9989,8 +10070,13 @@ static void test_reasoning_effort_caps() {
+ 
+     assert_effort_rejected("models/templates/IFM-K2-Horizon.jinja", { "minimal", "xhigh", "max" });
+     assert_effort_rejected("models/templates/tencent-Hy3.jinja", { "minimal", "medium", "xhigh", "max" });
++    assert_effort_rejected("models/templates/muse-glimmer.jinja", { "minimal", "max" });
++    assert_effort_rejected("models/templates/muse-glimmer-1.5.jinja", { "minimal", "max" });
++    assert_effort_rejected("models/templates/muse-spark.jinja", {});
++    assert_effort_rejected("models/templates/openai-gpt-oss-120b.jinja", { "minimal", "xhigh", "max" });
++    assert_effort_rejected("models/templates/llm-jp-llm-jp-4.1-8b-thinking.jinja", { "minimal", "xhigh", "max" });
++    assert_effort_rejected("models/templates/OVHaiLLM-Olala-v1.0-mini.jinja", { "minimal", "xhigh", "max" });
+     assert_effort_rejected("models/templates/deepseek-ai-DeepSeek-V4.jinja", {});
+-    assert_effort_rejected("models/templates/openai-gpt-oss-120b.jinja", {});
+     assert_effort_rejected("models/templates/Cohere2MoE.jinja", {});
+ }
+ 
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 7907794..7c1e6df 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1239,6 +1239,59 @@ private:
+     int64_t t_last_load_progress_ms = 0;
+ 
+     // keeps the prompts for the next start, the idle slots included
++    // Scope the upstream cache to one session. Never route ordinary RAM
++    // eviction here. The manager mounts a separate directory per build ABI.
++    std::string snapshot_compat;
++
++    void snapshot(server_slot & slot, const server_task & task, bool save) {
++        namespace fs = std::filesystem;
++        const char * root = std::getenv("AIMGR_CACHE_DIR");
++        if (!root || !*root || task.params.snapshot_chat.empty() ||
++                !task.params.cache_prompt || task.is_stateless() || task.is_parent()) {
++            return;
++        }
++        try {
++            const auto dir = fs::path(root) / task.params.snapshot_chat;
++            if (!save && !fs::exists(dir)) {
++                return;
++            }
++            if (fs::is_symlink(dir)) {
++                return;
++            }
++            fs::create_directories(dir);
++            if (snapshot_compat.empty()) {
++                const auto id = llama_state_seq_compat_id(ctx_tgt);
++                const auto draft = ctx_dft ? std::optional<uint64_t>(llama_state_seq_compat_id(ctx_dft)) : std::nullopt;
++                snapshot_compat = server_prompt_cache_disk_compat(params_base, id, draft);
++                const auto tmp = fs::path(root) / ".compat.tmp";
++                std::ofstream out(tmp);
++                out << snapshot_compat << std::endl;
++                out.close();
++                if (!out.good()) {
++                    snapshot_compat.clear();
++                    return;
++                }
++                fs::rename(tmp, fs::path(root) / ".compat");
++            }
++            server_prompt_cache cache(-1, slot.n_ctx);
++            cache.disk = std::make_unique<server_prompt_cache_disk>(dir.string(), snapshot_compat, 0, mctx != nullptr);
++            cache.disk->lora = params_base.lora_adapters;
++            cache.disk->min_tokens = 0;
++            if (save) {
++                if (!slot.prompt_save(cache) || !cache.disk->save(cache.states.front())) {
++                    SLT_WRN(slot, "%s", "failed to publish session snapshot\n");
++                }
++            } else if (!slot.prompt_load(cache, task.tokens, get_task_lora(task))) {
++                slot.prompt_clear();
++            }
++        } catch (const std::exception & e) {
++            if (!save) {
++                slot.prompt_clear();
++            }
++            SLT_WRN(slot, "session snapshot skipped: %s\n", e.what());
++        }
++    }
++
+     void flush_prompt_cache() {
+         if (!prompt_cache || !prompt_cache->disk) {
+             return;
+@@ -2200,6 +2253,7 @@ private:
+     }
+ 
+     bool launch_slot_with_task(server_slot & slot, server_task && task) {
++        snapshot(slot, task, false);
+         auto task_loras = get_task_lora(task);
+ 
+         // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
+@@ -2669,6 +2723,7 @@ private:
+     }
+ 
+     void send_final_response(server_slot & slot) {
++        snapshot(slot, *slot.task, true);
+         auto res = std::make_unique<server_task_result_cmpl_final>();
+ 
+         res->id      = slot.task->id;
+diff --git a/tools/server/server-schema.cpp b/tools/server/server-schema.cpp
+index e111e98..a62bace 100644
+--- a/tools/server/server-schema.cpp
++++ b/tools/server/server-schema.cpp
+@@ -498,6 +498,11 @@ task_params eval_llama_cmpl_schema(
+     params.n_predict     = params_base.n_predict;
+     params.n_cache_reuse = params_base.n_cache_reuse;
+     params.cache_prompt  = params_base.cache_prompt;
++    const auto session = json_value(data, "session_id", std::string());
++    if (session.size() == 74 && session.compare(0, 10, "coherence-") == 0 &&
++        session.find_first_not_of("0123456789abcdef", 10) == std::string::npos) {
++        params.snapshot_chat = session.substr(10);
++    }
+     params.antiprompt    = params_base.antiprompt;
+     params.sse_ping_interval = params_base.sse_ping_interval;
+ 
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 4c5b980..94609ec 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -355,6 +355,11 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
+ 
+     const size_t size_file = sizeof(header) + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints;
+ 
++    const bool session_store = std::getenv("AIMGR_CACHE_DIR") != nullptr;
++    if (session_store && fs::space(dir).available < size_file + (4ull << 30)) {
++        SRV_WRN("%s", "skipping session snapshot to preserve disk reserve\n");
++        return false;
++    }
+     if (limit_size > 0 && size_file > limit_size) {
+         stats.n_skips_quota++;
+         SRV_WRN(" - prompt size %.3f MiB exceeds disk cache size limit %.3f MiB, skipping\n",
+@@ -369,7 +374,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
+     refresh();
+ 
+     for (auto it = entries.begin(); it != entries.end(); ++it) {
+-        if (it->name == name) {
++        if (it->name == name && !session_store) {
+             SRV_TRC(" - prompt is already on disk, '%s'\n", name.c_str());
+             touch(it);
+             return true;
+@@ -433,7 +438,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
+ 
+     for (auto it = entries.begin(); it != entries.end();) {
+         const size_t n_cur = it->tokens.size();
+-        if (0 < n_cur && n_cur < tokens.size() && tokens.get_common_prefix(it->tokens) == n_cur) {
++        if ((session_store && it->name != name) || (!session_store && 0 < n_cur && n_cur < tokens.size() && tokens.get_common_prefix(it->tokens) == n_cur)) {
+             SRV_TRC(" - removing obsolete prompt with length %zu from disk, '%s'\n", n_cur, it->name.c_str());
+             it = remove(it);
+         } else {
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index 76ef70b..946fbd0 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -80,6 +80,7 @@ struct server_control_response {
+ struct task_params {
+     bool stream          = false;
+     bool include_usage   = false;
++    std::string snapshot_chat;
+     bool cache_prompt    = true; // remember the prompt to avoid reprocessing all prompt
+     bool return_tokens   = false;
+     bool return_progress = false;

@@ -102,15 +102,43 @@ def sync(profile, root, *, write=False):
     os.replace(tmp.name, path)
 
 
-def snapshot_patch():
-    return hashlib.sha256((ROOT / "patches/session-snapshots.patch").read_bytes()).hexdigest()
+PARSER_BASE = "6e57182938fdf4a0a201d12efadef3534b8bed4d"
+PARSER_PATCH = "muse-parser-snapshots.patch"
+PARSER_SHA256 = "88a9cad926ecd16706b8f4c13d1ee5c5949a71fbef46732263838814fb4414c3"
 
 
-def engine_build(profile):
+def snapshot_patch(*, parser_backport=True):
+    name = PARSER_PATCH if parser_backport else "session-snapshots.patch"
+    sha = hashlib.sha256((ROOT / "patches" / name).read_bytes()).hexdigest()
+    if parser_backport and sha != PARSER_SHA256:
+        raise ValueError("Parser backport checksum mismatch")
+    return sha
+
+
+def check_parser_package(profile, root):
+    """Validate the exact patch shipped to a staging copy of aimgr."""
+    engine_build(profile, parser_backport=True)
+    directory = root / "configs/engine-patches"
+    pin = read(directory / "llama.json")[PARSER_BASE]
+    if (
+        pin["source"] != profile["source_sha256"]
+        or pin["patch"] != PARSER_PATCH
+        or pin["sha256"] != PARSER_SHA256
+        or hashlib.sha256((directory / PARSER_PATCH).read_bytes()).hexdigest()
+        != PARSER_SHA256
+    ):
+        raise ValueError("aimgr does not contain the pinned parser backport")
+
+
+def engine_build(profile, *, parser_backport=None):
+    if parser_backport is None:
+        parser_backport = profile["release"] == PARSER_BASE
+    if parser_backport and profile["release"] != PARSER_BASE:
+        raise ValueError("Parser backport requires the original llama.cpp revision")
     inputs = [
         profile["source_sha256"],
         profile["image"],
-        snapshot_patch(),
+        snapshot_patch(parser_backport=parser_backport),
     ]
     digest = hashlib.sha256(
         json.dumps(inputs, separators=(",", ":")).encode()
@@ -118,7 +146,9 @@ def engine_build(profile):
     return profile["release"] + "-" + digest[:16]
 
 
-def verify_install(profile, root):
+def verify_install(profile, root, *, parser_backport=None):
+    if parser_backport is None:
+        parser_backport = profile["release"] == PARSER_BASE
     validate(profile)
     models = (
         root
@@ -136,7 +166,7 @@ def verify_install(profile, root):
     build = (
         root
         / "engines/llama.cpp/muse-glimmer-1.5-r9700/releases"
-        / engine_build(profile)
+        / engine_build(profile, parser_backport=parser_backport)
         / "build"
     )
     pins = read(build.parent / "aimgr-build.json")
@@ -144,7 +174,7 @@ def verify_install(profile, root):
         profile["release"],
         profile["source_sha256"],
         profile["image"],
-        snapshot_patch(),
+        snapshot_patch(parser_backport=parser_backport),
     ]:
         raise ValueError("Unexpected engine build inputs")
     cache = (build / "CMakeCache.txt").read_text()
@@ -165,8 +195,8 @@ def verify_install(profile, root):
         "model": profile["model"],
         "release": profile["release"],
         "verified_bytes": sizes,
-        "engine_build": engine_build(profile),
-        "snapshot_patch": snapshot_patch(),
+        "engine_build": engine_build(profile, parser_backport=parser_backport),
+        "snapshot_patch": snapshot_patch(parser_backport=parser_backport),
         "observed_binary_sha256": binaries,
     }
 
@@ -188,15 +218,42 @@ def main():
         type=Path,
         help="Verify an installed Muse directory and print a JSON receipt.",
     )
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--parser-backport",
+        action="store_true",
+        help="Require the production parser patch on its pinned upstream revision.",
+    )
+    group.add_argument(
+        "--previous",
+        action="store_true",
+        help="Verify the previous snapshot-only build for rollback.",
+    )
     args = parser.parse_args()
+    if args.previous and (args.sync or args.aimgr):
+        parser.error("Use --previous with --installed to check the rollback files")
     if args.sync and not args.aimgr:
         parser.error("--sync requires --aimgr")
     p = read(PROFILE)
     validate(p)
+    parser_backport = args.parser_backport or (
+        not args.previous and p["release"] == PARSER_BASE
+    )
+    if parser_backport:
+        build = engine_build(p, parser_backport=True)
+        if args.aimgr:
+            check_parser_package(p, args.aimgr)
     if args.aimgr:
         sync(p, args.aimgr, write=args.sync)
     if args.installed:
-        print(json.dumps(verify_install(p, args.installed), indent=2))
+        print(
+            json.dumps(
+                verify_install(p, args.installed, parser_backport=parser_backport),
+                indent=2,
+            )
+        )
+    elif parser_backport:
+        print(f"Verified parser package for {p['model']} ({build})")
     else:
         print(f"Verified {p['model']} ({p['contextWindow']:,} context)")
 
