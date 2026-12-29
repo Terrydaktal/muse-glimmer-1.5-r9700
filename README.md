@@ -2,7 +2,7 @@
 
 This repository defines the 30B Muse Glimmer 1.5 deployment on the AMD Radeon AI PRO R9700. It pins the exact files, llama.cpp revision, build image and inference settings. It also provides CPU tests, an installation verifier and a tokenizer check for long conversations that cross midnight.
 
-[aimgr](https://github.com/Terrydaktal/aimgr) builds the HIP server, generates the service unit, schedules GPU access and handles the chat API, telemetry and calendar updates. The current release uses upstream llama.cpp with no local kernel patches.
+[aimgr](https://github.com/Terrydaktal/aimgr) builds the HIP server, generates the service unit, schedules GPU access and handles the chat API, telemetry and calendar updates. The server patch adds session persistence using upstream llama.cpp state serialisation. The GPU kernels are unchanged.
 
 ## Current release
 
@@ -15,13 +15,28 @@ This repository defines the 30B Muse Glimmer 1.5 deployment on the AMD Radeon AI
 | Image input | INT4 multimodal projector |
 | Engine | [llama.cpp 6e571829](https://github.com/ggml-org/llama.cpp/commit/6e57182938fdf4a0a201d12efadef3534b8bed4d), HIP Release build for `gfx1201` |
 | Context | 786,432 tokens in one slot |
-| Cache | Active GPU KV, no persistent disk snapshots |
+| Cache | Active GPU KV and per-chat snapshots on the AI NVMe |
 
 The [release profile](configs/glimmer.json) records immutable source revisions and SHA-256 hashes. Model files, compiled libraries and chat content stay out of Git. The original model, adapter and engine terms apply to their respective artifacts.
+
+## Session persistence
+
+The manager mounts one private directory per compatible deployment at
+`AIMGR_CACHE_DIR`. The [session patch](patches/session-snapshots.patch) uses the
+native prompt cache to save target and draft state, tokens and checkpoints
+after a labelled completion. A new process compares the engine compatibility
+ID and token prefix before restoring. Each successful replacement retires
+older payloads for that chat. Sessions without a valid label remain transient.
+
+The manager packages the patch under `configs/engine-patches/`. When updating
+it, update the packaged copy and SHA-256 pin together and verify a cold process
+restore. Model pins remain separate from the patch. The worker writes full
+snapshots, so the final event can take longer on large contexts.
 
 ## Repository layout
 
 ```text
+patches/session-snapshots.patch       Session persistence for llama.cpp
 configs/glimmer.json           Model, engine and artifact pins
 tools/release.py               Validate pins, compare or update aimgr, check installed files
 tools/check_template.py        Verify the live model and compare token prefixes
@@ -51,7 +66,7 @@ The last command checks the packaged copy in `aimgr/configs/llama.json`, includi
 
 ## Verify an installed worker
 
-Pass the chat root `/mnt/ai-nvme/chat/` to the verifier. Model weights live in `models/Muse-Glimmer-1.5-30B-INT4-Q4_K/` under that root. The verifier locates the pinned build under `/mnt/ai-nvme/chat/engines/llama.cpp/muse-glimmer-1.5-r9700/releases/<revision>/`. The installed service mounts the build directly.
+Pass the chat root `/mnt/ai-nvme/chat/` to the verifier. Model weights live in `models/Muse-Glimmer-1.5-30B-INT4-Q4_K-abliterated/` under that root. The verifier locates the pinned build under `/mnt/ai-nvme/chat/engines/llama.cpp/muse-glimmer-1.5-r9700/releases/<revision>-<build-digest>/`. The installed service mounts the build directly.
 
 On the AI host, run the following from a copy of this repository. The verifier reads about 19.25 GB, checks all four GGUF hashes and inspects the HIP build settings. It prints file sizes and observed binary fingerprints as JSON. Those binary hashes describe the measured build and can vary across toolchains.
 

@@ -1,0 +1,134 @@
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -80,6 +80,7 @@
+ struct task_params {
+     bool stream          = false;
+     bool include_usage   = false;
++    std::string snapshot_chat;
+     bool cache_prompt    = true; // remember the prompt to avoid reprocessing all prompt
+     bool return_tokens   = false;
+     bool return_progress = false;
+--- a/tools/server/server-schema.cpp
++++ b/tools/server/server-schema.cpp
+@@ -498,6 +498,11 @@
+     params.n_predict     = params_base.n_predict;
+     params.n_cache_reuse = params_base.n_cache_reuse;
+     params.cache_prompt  = params_base.cache_prompt;
++    const auto session = json_value(data, "session_id", std::string());
++    if (session.size() == 74 && session.compare(0, 10, "coherence-") == 0 &&
++        session.find_first_not_of("0123456789abcdef", 10) == std::string::npos) {
++        params.snapshot_chat = session.substr(10);
++    }
+     params.antiprompt    = params_base.antiprompt;
+     params.sse_ping_interval = params_base.sse_ping_interval;
+ 
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1239,6 +1239,59 @@
+     int64_t t_last_load_progress_ms = 0;
+ 
+     // keeps the prompts for the next start, the idle slots included
++    // Scope the upstream cache to one session. Never route ordinary RAM
++    // eviction here. The manager mounts a separate directory per build ABI.
++    std::string snapshot_compat;
++
++    void snapshot(server_slot & slot, const server_task & task, bool save) {
++        namespace fs = std::filesystem;
++        const char * root = std::getenv("AIMGR_CACHE_DIR");
++        if (!root || !*root || task.params.snapshot_chat.empty() ||
++                !task.params.cache_prompt || task.is_stateless() || task.is_parent()) {
++            return;
++        }
++        try {
++            const auto dir = fs::path(root) / task.params.snapshot_chat;
++            if (!save && !fs::exists(dir)) {
++                return;
++            }
++            if (fs::is_symlink(dir)) {
++                return;
++            }
++            fs::create_directories(dir);
++            if (snapshot_compat.empty()) {
++                const auto id = llama_state_seq_compat_id(ctx_tgt);
++                const auto draft = ctx_dft ? std::optional<uint64_t>(llama_state_seq_compat_id(ctx_dft)) : std::nullopt;
++                snapshot_compat = server_prompt_cache_disk_compat(params_base, id, draft);
++                const auto tmp = fs::path(root) / ".compat.tmp";
++                std::ofstream out(tmp);
++                out << snapshot_compat << std::endl;
++                out.close();
++                if (!out.good()) {
++                    snapshot_compat.clear();
++                    return;
++                }
++                fs::rename(tmp, fs::path(root) / ".compat");
++            }
++            server_prompt_cache cache(-1, slot.n_ctx);
++            cache.disk = std::make_unique<server_prompt_cache_disk>(dir.string(), snapshot_compat, 0, mctx != nullptr);
++            cache.disk->lora = params_base.lora_adapters;
++            cache.disk->min_tokens = 0;
++            if (save) {
++                if (!slot.prompt_save(cache) || !cache.disk->save(cache.states.front())) {
++                    SLT_WRN(slot, "%s", "failed to publish session snapshot\n");
++                }
++            } else if (!slot.prompt_load(cache, task.tokens, get_task_lora(task))) {
++                slot.prompt_clear();
++            }
++        } catch (const std::exception & e) {
++            if (!save) {
++                slot.prompt_clear();
++            }
++            SLT_WRN(slot, "session snapshot skipped: %s\n", e.what());
++        }
++    }
++
+     void flush_prompt_cache() {
+         if (!prompt_cache || !prompt_cache->disk) {
+             return;
+@@ -2200,6 +2253,7 @@
+     }
+ 
+     bool launch_slot_with_task(server_slot & slot, server_task && task) {
++        snapshot(slot, task, false);
+         auto task_loras = get_task_lora(task);
+ 
+         // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
+@@ -2669,6 +2723,7 @@
+     }
+ 
+     void send_final_response(server_slot & slot) {
++        snapshot(slot, *slot.task, true);
+         auto res = std::make_unique<server_task_result_cmpl_final>();
+ 
+         res->id      = slot.task->id;
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -355,6 +355,11 @@
+ 
+     const size_t size_file = sizeof(header) + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints;
+ 
++    const bool session_store = std::getenv("AIMGR_CACHE_DIR") != nullptr;
++    if (session_store && fs::space(dir).available < size_file + (4ull << 30)) {
++        SRV_WRN("%s", "skipping session snapshot to preserve disk reserve\n");
++        return false;
++    }
+     if (limit_size > 0 && size_file > limit_size) {
+         stats.n_skips_quota++;
+         SRV_WRN(" - prompt size %.3f MiB exceeds disk cache size limit %.3f MiB, skipping\n",
+@@ -369,7 +374,7 @@
+     refresh();
+ 
+     for (auto it = entries.begin(); it != entries.end(); ++it) {
+-        if (it->name == name) {
++        if (it->name == name && !session_store) {
+             SRV_TRC(" - prompt is already on disk, '%s'\n", name.c_str());
+             touch(it);
+             return true;
+@@ -433,7 +438,7 @@
+ 
+     for (auto it = entries.begin(); it != entries.end();) {
+         const size_t n_cur = it->tokens.size();
+-        if (0 < n_cur && n_cur < tokens.size() && tokens.get_common_prefix(it->tokens) == n_cur) {
++        if ((session_store && it->name != name) || (!session_store && 0 < n_cur && n_cur < tokens.size() && tokens.get_common_prefix(it->tokens) == n_cur)) {
+             SRV_TRC(" - removing obsolete prompt with length %zu from disk, '%s'\n", n_cur, it->name.c_str());
+             it = remove(it);
+         } else {

@@ -57,17 +57,27 @@ class ReleaseTests(unittest.TestCase):
 
     def test_installation(self):
         p = self.profile
-        model = self.root / "models" / p["weights"]
+        model = self.root / "models" / (p["weights"] + "-abliterated")
         model.mkdir(parents=True)
         p["files"] = {k: hashlib.sha256(k.encode()).hexdigest() for k in p["files"]}
         lora = p["lora"]["file"]
         p["lora"]["sha256"] = hashlib.sha256(lora.encode()).hexdigest()
         for name in [*p["files"], lora]:
             (model / name).write_bytes(name.encode())
-        build = self.root / "engines/llama.cpp/muse-glimmer-1.5-r9700/releases" / p["release"] / "build"
+        build = (
+            self.root
+            / "engines/llama.cpp/muse-glimmer-1.5-r9700/releases"
+            / release.engine_build(p)
+            / "build"
+        )
         (build / "bin").mkdir(parents=True)
         for name in ("llama-server", "libllama.so", "libmtmd.so", "libggml-hip.so"):
             (build / "bin" / name).write_bytes(b"fixture")
+        (build.parent / "aimgr-build.json").write_text(
+            json.dumps(
+                [p["release"], p["source_sha256"], p["image"], release.snapshot_patch()]
+            )
+        )
         cache = build / "CMakeCache.txt"
         cache.write_text(
             "CMAKE_BUILD_TYPE:STRING=Release\nGGML_HIP:BOOL=ON\nCMAKE_HIP_ARCHITECTURES:STRING=gfx1201\nAMDGPU_TARGETS:STRING=gfx1201\nLLAMA_BUILD_SERVER:BOOL=ON\n"

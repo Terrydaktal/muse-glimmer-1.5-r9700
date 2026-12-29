@@ -102,9 +102,29 @@ def sync(profile, root, *, write=False):
     os.replace(tmp.name, path)
 
 
+def snapshot_patch():
+    return hashlib.sha256((ROOT / "patches/session-snapshots.patch").read_bytes()).hexdigest()
+
+
+def engine_build(profile):
+    inputs = [
+        profile["source_sha256"],
+        profile["image"],
+        snapshot_patch(),
+    ]
+    digest = hashlib.sha256(
+        json.dumps(inputs, separators=(",", ":")).encode()
+    ).hexdigest()
+    return profile["release"] + "-" + digest[:16]
+
+
 def verify_install(profile, root):
     validate(profile)
-    models = root / "models" / profile["weights"]
+    models = (
+        root
+        / "models"
+        / (profile["weights"].removesuffix("-abliterated") + "-abliterated")
+    )
     lora = profile["lora"]
     sizes = {}
     for name, digest in (profile["files"] | {lora["file"]: lora["sha256"]}).items():
@@ -113,7 +133,20 @@ def verify_install(profile, root):
             if hashlib.file_digest(f, "sha256").hexdigest() != digest:
                 raise ValueError(f"Checksum mismatch for {name}")
             sizes[name] = os.fstat(f.fileno()).st_size
-    build = root / "engines/llama.cpp/muse-glimmer-1.5-r9700/releases" / profile["release"] / "build"
+    build = (
+        root
+        / "engines/llama.cpp/muse-glimmer-1.5-r9700/releases"
+        / engine_build(profile)
+        / "build"
+    )
+    pins = read(build.parent / "aimgr-build.json")
+    if pins != [
+        profile["release"],
+        profile["source_sha256"],
+        profile["image"],
+        snapshot_patch(),
+    ]:
+        raise ValueError("Unexpected engine build inputs")
     cache = (build / "CMakeCache.txt").read_text()
     for key, value in {
         "CMAKE_BUILD_TYPE": "Release",
@@ -132,6 +165,8 @@ def verify_install(profile, root):
         "model": profile["model"],
         "release": profile["release"],
         "verified_bytes": sizes,
+        "engine_build": engine_build(profile),
+        "snapshot_patch": snapshot_patch(),
         "observed_binary_sha256": binaries,
     }
 

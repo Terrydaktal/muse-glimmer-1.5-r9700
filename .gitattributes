@@ -1,0 +1,2 @@
+# Keep checksummed patches byte-exact, including unified diff context markers.
+patches/*.patch -text whitespace=-blank-at-eol
